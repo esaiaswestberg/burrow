@@ -1,0 +1,273 @@
+# Burrow — Project Plan
+
+Burrow is a macOS menu bar utility for managing SSH port tunnels. You configure **Machines** (SSH hosts) and **Projects** (named sets of tunnels). Projects toggle on and off from the menu bar, and a full window handles configuration. Burrow checks for port collisions before and during activation and warns about them.
+
+## 1. Decisions
+
+| Area | Decision |
+|---|---|
+| Stack | Swift + SwiftUI (AppKit for the status item / NSMenu) |
+| Minimum OS | macOS 14 Sonoma (`@Observable`, modern SwiftUI) |
+| SSH engine | Spawns the system `/usr/bin/ssh` (path can be changed in prefs) |
+| Process model | One ssh **ControlMaster** per machine; forwards added and removed with `ssh -O forward` / `-O cancel` |
+| Distribution | Open source, MIT, signed and notarized DMG on GitHub Releases, Homebrew cask, Sparkle auto-update. Not sandboxed. |
+| Config storage | YAML in `~/.config/burrow/`, live-reloaded on hand edits; secrets in the macOS Keychain |
+| Concurrency | Any number of projects can be active at once |
+| Collision policy | Start the tunnels that don't conflict, skip the ones that do, and warn (badge + notification) |
+| Low ports (<1024) | Allowed with no helper (macOS 10.14+ permits unprivileged binds); show a clear error if the bind fails |
+| Scope | Everything below ships in v1.0, built in the milestone order in §9 |
+
+## 2. Domain model
+
+```
+Machine
+  id: UUID
+  name: String
+  source: .sshConfigAlias(String) | .manual(ManualHost)
+  ManualHost: hostname, user?, port (22), identityFile?, proxyJump?
+  extraOptions: [String: String]     // free-form -o options
+  auth: .agent | .keyWithPassphrase | .password   // secrets in Keychain
+  keepalive: ServerAliveInterval / CountMax (defaults 15 / 3)
+
+Project
+  id: UUID
+  name: String
+  tunnels: [Tunnel]
+  hooks: { onUp: String?, onDown: String? }
+  hotkey: KeyCombo?
+
+Tunnel
+  id: UUID
+  name: String                  // "Postgres"
+  machineId: UUID               // set per tunnel, so a project can span hosts
+  enabled: Bool                 // toggle inside a project
+  kind:
+    .local(bindAddress, localPort, remoteHost, remotePort)     // -L
+    .remote(remoteBindAddress, remotePort, localHost, localPort) // -R
+    .dynamic(bindAddress, localPort)                           // -D (SOCKS)
+```
+
+Runtime state (not persisted except "active projects" for restore-on-launch):
+
+```
+MachineConnection: .idle | .connecting | .authenticating | .connected | .reconnecting(attempt, nextAt) | .failed(Error)
+TunnelState:      .inactive | .starting | .up | .conflict(Collision) | .failed(Error)
+```
+
+## 3. Config files (`~/.config/burrow/`)
+
+```
+~/.config/burrow/
+  config.yaml          # preferences + machines + projects
+  projects/*.yaml      # optional: one file per project (import/export format)
+```
+
+Example:
+
+```yaml
+version: 1
+preferences:
+  launchAtLogin: true
+  sshPath: /usr/bin/ssh
+  notifications: { connection: true, collisions: true, auth: true }
+  reconnect: { enabled: true, maxBackoffSeconds: 60 }
+  menuHotkey: "ctrl+opt+b"
+
+machines:
+  - id: 6f1c…
+    name: Prod bastion
+    sshConfigAlias: prod-bastion
+  - id: 91ab…
+    name: Staging DB box
+    hostname: 10.0.4.12
+    user: deploy
+    port: 22
+    identityFile: ~/.ssh/id_ed25519
+    proxyJump: prod-bastion
+    auth: keyWithPassphrase
+    options: { Compression: "yes" }
+
+projects:
+  - id: a77e…
+    name: Shop backend
+    hotkey: "ctrl+opt+1"
+    hooks:
+      onUp: "open http://localhost:8080"
+    tunnels:
+      - name: Postgres
+        machine: 91ab…
+        local:  { bind: 127.0.0.1, port: 5432, to: db.internal:5432 }
+      - name: Redis
+        machine: 91ab…
+        enabled: false
+        local:  { port: 6379, to: localhost:6379 }
+      - name: Webhook receiver
+        machine: 6f1c…
+        remote: { bind: 127.0.0.1, port: 9000, to: localhost:3000 }
+      - name: SOCKS
+        machine: 6f1c…
+        dynamic: { port: 1080 }
+```
+
+- Codec: [Yams](https://github.com/jpsim/Yams) + `Codable`, with a schema `version` field for migrations.
+- Live reload: a DispatchSource/FSEvents watcher on the directory. If the file is invalid, keep the last good config and show an error banner plus a menu bar badge.
+- Writes are atomic (write to a temp file, then rename). Self-triggered change events are ignored.
+- Secrets are never written to YAML. Keychain items are keyed `burrow.<machineId>.password` / `.passphrase`.
+
+## 4. SSH engine
+
+### 4.1 Per-machine ControlMaster
+```
+ssh -M -N -S <ctlpath> \
+    -o ControlPersist=no -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o StrictHostKeyChecking=ask \
+    [-J jump] [-i key] [-p port] [-o k=v …] <host-or-alias>
+```
+- Add a forward: `ssh -S <ctlpath> -O forward -L 127.0.0.1:5432:db.internal:5432 <host>`
+- Remove one: `ssh -S <ctlpath> -O cancel -L …`
+- Check: `ssh -S <ctlpath> -O check <host>`
+- **ControlPath length:** Unix socket paths max out at 104 bytes. Use a short dir like `/tmp/burrow-$UID/` (mode 0700) with a hashed filename (`%C`-style), not Application Support.
+- The master starts when the first tunnel on that machine activates and stops when the last one deactivates.
+- Each machine's stdout/stderr goes into a ring buffer (feeds the Log view).
+
+### 4.2 Resolving machines
+- Hosts from `~/.ssh/config` are listed by parsing `Host` entries (following `Include`, skipping wildcard patterns).
+- The effective settings for display and validation come from `ssh -G <alias>`. That output is authoritative and needs no custom config parser.
+
+### 4.3 Auth via askpass
+- `BurrowAskpass` is a small helper binary embedded in the app bundle. It is set as `SSH_ASKPASS` with `SSH_ASKPASS_REQUIRE=force` and `DISPLAY` unset or dummy.
+- The helper forwards each prompt to the main app over a Unix socket / XPC. The app classifies it:
+  - **Passphrase / password** → check Keychain first, otherwise show a SwiftUI prompt with a "Save to Keychain" checkbox.
+  - **Host key** ("Are you sure you want to continue connecting…", with fingerprint) → trust dialog showing the fingerprint and accept / reject.
+  - **Keyboard-interactive / 2FA** (OTP, Duo) → generic prompt, never saved.
+- If a saved secret is rejected, the stale Keychain entry is cleared and the user is notified ("auth failure").
+- Agent auth (ssh-agent, 1Password, Secretive) works unchanged because `SSH_AUTH_SOCK` is inherited. Note that GUI apps may need `SSH_AUTH_SOCK` resolved from `launchctl getenv` or the user's shell.
+
+### 4.4 Connection test
+- The "Test connection" button runs `ssh -o BatchMode=no … <host> exit` through the same askpass path and reports success, auth error, host key issue, or a network error, with the ssh stderr attached.
+
+## 5. Collision detection
+
+A `CollisionEngine` is a pure function over (all projects, active set, live socket table). It is fully unit-tested.
+
+**Endpoint key:** `(side, scope, bindAddress, port)`
+- `side = .local` for `-L` / `-D`. `side = .remote(machineId)` for `-R`.
+- Wildcard binds (`0.0.0.0`, `*`, `::`) overlap every address on the same port. `localhost` normalizes to both `127.0.0.1` and `::1`.
+
+**Checks:**
+1. **Within a project:** two enabled tunnels with overlapping endpoints. Shown live in the editor.
+2. **Against active tunnels:** activating project B would overlap an endpoint already up in project A.
+3. **Against other processes (local side only):** before starting, try a test `bind()` on the address and port. If it fails, use `libproc` (`proc_pidfdinfo`) or `lsof -nP -iTCP:<port> -sTCP:LISTEN` to name the owner ("postgres, pid 812").
+4. **Remote side (-R):** a check on the remote host isn't possible up front, so a `-O forward` failure ("remote port forwarding failed") is reported as a collision on that tunnel.
+
+**Activation policy:** start every tunnel that doesn't conflict. Each conflicting one is marked `.conflict`, gets a warning badge in the menu, and appears in one notification ("Shop backend: 2 tunnels skipped — 5432 in use by postgres").
+
+**Edit-time:** port fields in the editor show a live ⚠︎ with a tooltip naming what they collide with. This covers within-project and other-project overlaps (informational) and the current OS listeners.
+
+**Port overview table:** every defined endpoint across all projects, sortable, with conflicts and the current OS owner highlighted.
+
+## 6. Lifecycle and health
+
+- **Health = process + port probe.** The master process must be alive and `-O check` must succeed. For `-L` / `-D`, a TCP connect to the local port must also succeed, every 10 s and right after activation. For `-R`, health comes from a successful `-O forward` plus the master's health.
+- **Auto-reconnect:** when the master exits or fails a probe, retry with exponential backoff and jitter (1 s → 60 s cap). After reconnecting, re-add every forward that should be active.
+- **Sleep / wake and network changes:** `NSWorkspace.didWakeNotification` and `NWPathMonitor`. On wake or a path change, run `-O check` immediately and rebuild if it fails. While offline, hold in `.reconnecting(waitingForNetwork)`.
+- **Restore on launch:** active project IDs persist (in `state.yaml` or UserDefaults) and are re-activated on start.
+- **Launch at login:** `SMAppService.mainApp`.
+- **Quit:** cancel forwards, stop masters (`-O exit`), and remove control sockets. Stale `/tmp/burrow-$UID` sockets are cleaned up on launch.
+- **Hooks:** run `onUp` once all of a project's enabled tunnels are up, and `onDown` after teardown. Commands run via `/bin/zsh -lc` with env `BURROW_PROJECT`, `BURROW_EVENT`, `BURROW_PORTS`. Output goes to the log, with a timeout of 30 s.
+
+## 7. UI
+
+### 7.1 Menu bar (NSStatusItem + native NSMenu)
+```
+[icon]
+ ─ Projects ─────────────
+ ✓ Shop backend        ⚠︎     ⌃⌥1
+   Analytics
+   Customer VPN-ish
+ ─ Machines ─────────────
+ ● Prod bastion      connected
+ ◐ Staging DB box    reconnecting…
+ ○ Lab server        idle
+ ────────────────────────
+ Open Burrow…            ⌘,
+ Quit Burrow             ⌘Q
+```
+- **Icon states:** outline = nothing active. Filled = something active. Orange dot = a warning (collision, reconnecting). Red dot = an error (auth or config failure). Template images handle light and dark mode.
+- The menu rebuilds live from `@Observable` state through `menuNeedsUpdate` / `NSMenuDelegate`.
+
+### 7.2 Main window (SwiftUI `NavigationSplitView`)
+- **Sidebar:** Projects, Machines, Port Overview, Logs. Preferences opens as a separate Settings scene.
+- **Project detail:** name, hotkey, hooks, and a table of tunnels (type, name, machine picker, bind, ports, target, enabled) with inline collision markers. Includes activate/deactivate.
+- **Machine detail:** source picker ("From ~/.ssh/config" vs "Manual"), fields, auth method, extra options key/value editor, "Test connection", resolved `ssh -G` view, and Keychain "Forget saved secret".
+- **Logs:** per-machine ssh stderr plus Burrow events, filterable, with copy/export.
+- **Preferences:** launch at login, notifications per category, reconnect policy, ssh binary path, global menu hotkey, config folder ("Reveal in Finder").
+- **Onboarding (first run):** import hosts from `~/.ssh/config` (multi-select) → create a first project → toggle it from the menu bar.
+- **Dock policy:** `.accessory` normally, switching to `.regular` while the main window is open and back when it closes.
+
+### 7.3 Notifications (UserNotifications)
+- A machine lost or restored its connection (connection drops are debounced so a quick blip doesn't notify)
+- Tunnels skipped on activation due to collisions
+- Auth failures
+
+### 7.4 Global hotkeys
+- [KeyboardShortcuts](https://github.com/sindresorhus/KeyboardShortcuts) provides a per-project toggle hotkey and an "open menu" hotkey.
+
+### 7.5 Import / export
+- Export a project as a standalone YAML file with machine references embedded by alias or name.
+- On import, references are matched to existing machines, or the user is offered to create the missing ones.
+
+## 8. Code layout
+
+```
+Burrow.xcodeproj
+Packages/BurrowCore/            # SwiftPM, no UI, fully testable
+  Model/        Machine, Project, Tunnel, Endpoint
+  Config/       YAML codec, migrations, ConfigStore (+ file watcher)
+  SSH/          SSHCommandBuilder, ControlMaster, SSHConfigReader (Host list, ssh -G)
+  Collision/    CollisionEngine, PortProbe (bind test, libproc/lsof owner lookup)
+  Runtime/      TunnelManager (state machine), HealthMonitor, Reconnector, HookRunner
+  Secrets/      KeychainStore
+  Askpass/      AskpassServer (socket), PromptClassifier
+Burrow/                         # App target
+  App/          BurrowApp, AppDelegate, ActivationPolicy
+  MenuBar/      StatusItemController, MenuBuilder, IconRenderer
+  Windows/      Projects, Machines, PortOverview, Logs, Preferences, Onboarding, Prompts
+BurrowAskpass/                  # tiny CLI target embedded in Contents/MacOS
+Tests/
+  BurrowCoreTests/              # unit: codec, collisions, arg building, prompt classifier
+  IntegrationTests/             # against a local sshd (Docker linuxserver/openssh-server)
+```
+
+Dependencies: Yams, KeyboardShortcuts, Sparkle. Nothing else.
+
+## 9. Milestones (all ship in v1.0)
+
+1. **Skeleton.** Xcode project, BurrowCore package, menu bar item with Open/Quit, activation policy switching, CI (GitHub Actions: build and test).
+2. **Model and config.** Codable models, YAML codec, ConfigStore with atomic writes and live reload, sample config.
+3. **SSH core.** Command builder, ControlMaster lifecycle, `-O forward/cancel/check`, log capture. `-L` end to end with agent auth.
+4. **All tunnel types.** `-R` and `-D`, per-tunnel enable, per-tunnel machine, multiple concurrent projects.
+5. **Collisions.** CollisionEngine, bind probe and owner lookup, the "start rest + warn" policy, menu badges.
+6. **Auth.** Askpass helper and IPC, passphrase and password prompts with Keychain, host-key trust dialog, 2FA prompts.
+7. **Resilience.** Health monitor, backoff reconnect, sleep/wake and NWPathMonitor, restore on launch, clean quit, stale socket cleanup.
+8. **Main window.** Projects and Machines editors with inline collision markers, ssh config import, Test connection, Port overview, Logs.
+9. **Polish features.** Preferences, launch at login, notifications, global hotkeys, hooks, import/export, onboarding.
+10. **Release.** App icon and menu bar glyphs, Developer ID signing, notarization in CI, DMG, Sparkle appcast, Homebrew cask, README and docs, MIT LICENSE.
+
+## 10. Testing strategy
+- **Unit:**
+  - Collision matrix: wildcard vs specific binds, IPv4/IPv6, and remote vs local sides
+  - YAML round-trips and migrations
+  - Exact ssh argv snapshots per tunnel type
+  - Askpass prompt classification using real OpenSSH prompt strings
+- **Integration:** a Dockerized sshd with password, key, and keyboard-interactive users. Cases: forwards actually pass traffic, killing sshd triggers reconnect, a remote port in use triggers a `-R` failure, and an occupied local port triggers a skip.
+- **Manual QA checklist:** sleep/wake, Wi-Fi switch, VPN up/down, 1Password and Secretive agents, ProxyJump chains.
+
+## 11. Risks and open questions
+- **`SSH_AUTH_SOCK` in GUI apps.** Some agents (1Password, Secretive) set it only in the shell. Need a strategy: read `IdentityAgent` from `ssh -G`, which ssh handles itself, or let the user set it in Preferences.
+- **ControlMaster and 2FA.** One master means one 2FA prompt per machine connection, which is good. Each reconnect still prompts again, which can get noisy on flaky networks.
+- **Remote collisions** can only be detected reactively.
+- **Bind-test race:** a port can be taken between the probe and ssh's bind. `ExitOnForwardFailure` and `-O forward` errors catch this, and it's reported the same way.
+- **`0.0.0.0` binds** expose ports to the LAN. Show a warning in the editor.
+- **App Store** is out of scope. The sandbox is incompatible with spawning ssh and reading `~/.ssh`.
