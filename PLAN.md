@@ -220,9 +220,13 @@ A `CollisionEngine` is a pure function over (all projects, active set, live sock
 
 ## 8. Code layout
 
+The project is a single SwiftPM package (no `.xcodeproj`), so it builds with only the Command Line Tools and on CI. `scripts/bundle.sh` assembles `build/Burrow.app` from the built executable and `Support/Info.plist`. Xcode can open `Package.swift` directly. `make build | test | app | run | clean` wraps the common commands.
+
 ```
-Burrow.xcodeproj
-Packages/BurrowCore/            # SwiftPM, no UI, fully testable
+Package.swift
+Support/Info.plist              # LSUIElement, bundle id, min OS
+scripts/bundle.sh               # swift build + assemble and ad-hoc sign Burrow.app
+Sources/BurrowCore/             # library, no UI, fully testable
   Model/        Machine, Project, Tunnel, Endpoint
   Config/       YAML codec, migrations, ConfigStore (+ file watcher)
   SSH/          SSHCommandBuilder, ControlMaster, SSHConfigReader (Host list, ssh -G)
@@ -230,11 +234,11 @@ Packages/BurrowCore/            # SwiftPM, no UI, fully testable
   Runtime/      TunnelManager (state machine), HealthMonitor, Reconnector, HookRunner
   Secrets/      KeychainStore
   Askpass/      AskpassServer (socket), PromptClassifier
-Burrow/                         # App target
-  App/          BurrowApp, AppDelegate, ActivationPolicy
+Sources/Burrow/                 # executable app target (AppKit entry point hosting SwiftUI views)
+  App/          main, AppDelegate, MainMenu
   MenuBar/      StatusItemController, MenuBuilder, IconRenderer
   Windows/      Projects, Machines, PortOverview, Logs, Preferences, Onboarding, Prompts
-BurrowAskpass/                  # tiny CLI target embedded in Contents/MacOS
+Sources/BurrowAskpass/          # tiny CLI target, copied into Contents/MacOS by bundle.sh
 Tests/
   BurrowCoreTests/              # unit: codec, collisions, arg building, prompt classifier
   IntegrationTests/             # against a local sshd (Docker linuxserver/openssh-server)
@@ -270,4 +274,5 @@ Dependencies: Yams, KeyboardShortcuts, Sparkle. Nothing else.
 - **Remote collisions** can only be detected reactively.
 - **Bind-test race:** a port can be taken between the probe and ssh's bind. `ExitOnForwardFailure` and `-O forward` errors catch this, and it's reported the same way.
 - **`0.0.0.0` binds** expose ports to the LAN. Show a warning in the editor.
+- **Building with only the Command Line Tools.** They ship no SwiftUI macro plugin, so with the macOS 27 SDK `@State` and `#Preview` don't compile locally. Views take `@Observable` models (Observation macros do ship) and use explicit `Binding(get:set:)`. swift-testing needs `-plugin-path …/host/plugins/testing`, which the Makefile adds. Installing Xcode removes both limits, and CI already uses Xcode.
 - **App Store** is out of scope. The sandbox is incompatible with spawning ssh and reading `~/.ssh`.
