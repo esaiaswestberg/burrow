@@ -1,0 +1,131 @@
+import Foundation
+
+/// A problem found in a config that decoded successfully.
+public struct ConfigIssue: Hashable, Sendable, CustomStringConvertible {
+    public enum Severity: Hashable, Sendable {
+        /// The config is rejected; the last good config stays active.
+        case error
+        /// The config loads; the affected entry may not work or may be risky.
+        case warning
+    }
+
+    public var severity: Severity
+    /// Where the problem is, e.g. `projects[0].tunnels[1].machine`.
+    public var path: String
+    public var message: String
+
+    public init(_ severity: Severity, _ path: String, _ message: String) {
+        self.severity = severity
+        self.path = path
+        self.message = message
+    }
+
+    public var description: String { "\(path): \(message)" }
+}
+
+/// Structural checks that decoding alone can't express. Port collisions are
+/// handled separately by the collision engine.
+public enum ConfigValidator {
+    static let validPorts = 1...65535
+    static let wildcardBinds: Set<String> = ["0.0.0.0", "*", "::", "[::]", ""]
+
+    public static func validate(_ config: BurrowConfig) -> [ConfigIssue] {
+        var issues: [ConfigIssue] = []
+        func error(_ path: String, _ message: String) { issues.append(.init(.error, path, message)) }
+        func warning(_ path: String, _ message: String) { issues.append(.init(.warning, path, message)) }
+
+        let prefs = config.preferences
+        if !prefs.sshPath.hasPrefix("/") {
+            error("preferences.sshPath", "must be an absolute path, e.g. /usr/bin/ssh")
+        }
+        if prefs.reconnect.maxBackoffSeconds < 1 {
+            error("preferences.reconnect.maxBackoffSeconds", "must be at least 1")
+        }
+
+        var machineIDs: [EntityID: String] = [:]
+        for (i, machine) in config.machines.enumerated() {
+            let path = "machines[\(i)]"
+            if let first = machineIDs[machine.id] {
+                error("\(path).id", "\"\(machine.id)\" is already used by \(first)")
+            } else {
+                machineIDs[machine.id] = path
+            }
+            if machine.name.trimmingCharacters(in: .whitespaces).isEmpty {
+                error("\(path).name", "must not be empty")
+            }
+            switch machine.source {
+            case .sshConfigAlias(let alias):
+                if alias.trimmingCharacters(in: .whitespaces).isEmpty {
+                    error("\(path).sshConfigAlias", "must not be empty")
+                }
+            case .manual(let host):
+                if host.hostname.trimmingCharacters(in: .whitespaces).isEmpty {
+                    error("\(path).hostname", "must not be empty")
+                }
+                if !validPorts.contains(host.port) {
+                    error("\(path).port", "\(host.port) is not a valid port (1–65535)")
+                }
+            }
+            if let keepalive = machine.keepalive {
+                if keepalive.interval < 1 { error("\(path).keepalive.interval", "must be at least 1") }
+                if keepalive.countMax < 1 { error("\(path).keepalive.countMax", "must be at least 1") }
+            }
+        }
+
+        var projectIDs: [EntityID: String] = [:]
+        var tunnelIDs: [EntityID: String] = [:]
+        for (p, project) in config.projects.enumerated() {
+            let projectPath = "projects[\(p)]"
+            if let first = projectIDs[project.id] {
+                error("\(projectPath).id", "\"\(project.id)\" is already used by \(first)")
+            } else {
+                projectIDs[project.id] = projectPath
+            }
+            if project.name.trimmingCharacters(in: .whitespaces).isEmpty {
+                error("\(projectPath).name", "must not be empty")
+            }
+
+            for (t, tunnel) in project.tunnels.enumerated() {
+                let path = "\(projectPath).tunnels[\(t)]"
+                if let first = tunnelIDs[tunnel.id] {
+                    error("\(path).id", "\"\(tunnel.id)\" is already used by \(first)")
+                } else {
+                    tunnelIDs[tunnel.id] = path
+                }
+                if tunnel.name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    error("\(path).name", "must not be empty")
+                }
+                // A dangling reference only breaks this tunnel, so don't reject the whole file.
+                if machineIDs[tunnel.machineID] == nil {
+                    warning("\(path).machine", "no machine has id \"\(tunnel.machineID)\"; this tunnel can't start")
+                }
+
+                let kindKey: String
+                var target: HostPort?
+                switch tunnel.kind {
+                case .local(_, _, let t): kindKey = "local"; target = t
+                case .remote(_, _, let t): kindKey = "remote"; target = t
+                case .dynamic: kindKey = "dynamic"
+                }
+                let port = tunnel.kind.listenPort
+                if !validPorts.contains(port) {
+                    error("\(path).\(kindKey).port", "\(port) is not a valid port (1–65535)")
+                }
+                if let target, !validPorts.contains(target.port) {
+                    error("\(path).\(kindKey).to", "\(target.port) is not a valid port (1–65535)")
+                }
+                if let bind = tunnel.kind.bindAddress, wildcardBinds.contains(bind) {
+                    let side = kindKey == "remote" ? "the machine's network" : "your local network"
+                    warning("\(path).\(kindKey).bind", "binding to all interfaces exposes this port to \(side)")
+                }
+            }
+        }
+
+        return issues
+    }
+}
+
+extension Array where Element == ConfigIssue {
+    public var errors: [ConfigIssue] { filter { $0.severity == .error } }
+    public var warnings: [ConfigIssue] { filter { $0.severity == .warning } }
+}

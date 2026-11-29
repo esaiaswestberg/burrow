@@ -1,0 +1,66 @@
+import Testing
+@testable import BurrowCore
+
+@Suite struct ConfigValidatorTests {
+    let box = Machine(id: "box", name: "Box", source: .sshConfigAlias("box"))
+
+    func config(tunnels: [Tunnel], machines: [Machine]? = nil) -> BurrowConfig {
+        BurrowConfig(machines: machines ?? [box], projects: [Project(id: "p", name: "P", tunnels: tunnels)])
+    }
+
+    func local(_ id: EntityID = .generate(), port: Int = 5432, targetPort: Int = 5432,
+               bind: String? = nil, machine: EntityID = "box") -> Tunnel {
+        Tunnel(id: id, name: "T", machineID: machine,
+               kind: .local(bind: bind, port: port, target: .init(host: "db", port: targetPort)))
+    }
+
+    @Test func validConfigHasNoIssues() {
+        #expect(ConfigValidator.validate(config(tunnels: [local()])).isEmpty)
+    }
+
+    @Test func duplicateIDsAreErrors() {
+        let issues = ConfigValidator.validate(BurrowConfig(
+            machines: [box, box],
+            projects: [
+                Project(id: "p", name: "A", tunnels: [local("t"), local("t", port: 1)]),
+                Project(id: "p", name: "B"),
+            ]
+        ))
+        #expect(issues.errors.map(\.path) == ["machines[1].id", "projects[0].tunnels[1].id", "projects[1].id"])
+        #expect(issues.errors[0].message.contains("machines[0]"))
+    }
+
+    @Test(arguments: [0, -1, 65536])
+    func outOfRangePortsAreErrors(port: Int) {
+        let issues = ConfigValidator.validate(config(tunnels: [local(port: port, targetPort: port)]))
+        #expect(issues.errors.map(\.path) == ["projects[0].tunnels[0].local.port", "projects[0].tunnels[0].local.to"])
+    }
+
+    @Test func lowPortsAreAllowed() {
+        #expect(ConfigValidator.validate(config(tunnels: [local(port: 80)])).isEmpty)
+    }
+
+    @Test func unknownMachineIsOnlyAWarning() {
+        let issues = ConfigValidator.validate(config(tunnels: [local(machine: "gone")]))
+        #expect(issues.errors.isEmpty)
+        #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[0].machine"])
+    }
+
+    @Test(arguments: ["0.0.0.0", "*", "::"])
+    func wildcardBindsWarn(bind: String) {
+        let issues = ConfigValidator.validate(config(tunnels: [local(bind: bind)]))
+        #expect(issues.errors.isEmpty)
+        #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[0].local.bind"])
+    }
+
+    @Test func emptyNamesAndBadPreferencesAreErrors() {
+        var c = BurrowConfig(machines: [Machine(id: "m", name: "  ", source: .manual(.init(hostname: "", port: 0)))])
+        c.preferences.sshPath = "ssh"
+        c.preferences.reconnect.maxBackoffSeconds = 0
+        let paths = ConfigValidator.validate(c).errors.map(\.path)
+        #expect(paths == [
+            "preferences.sshPath", "preferences.reconnect.maxBackoffSeconds",
+            "machines[0].name", "machines[0].hostname", "machines[0].port",
+        ])
+    }
+}

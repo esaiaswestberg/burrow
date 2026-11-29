@@ -109,9 +109,13 @@ projects:
         dynamic: { port: 1080 }
 ```
 
-- Codec: [Yams](https://github.com/jpsim/Yams) + `Codable`, with a schema `version` field for migrations.
-- Live reload: a DispatchSource/FSEvents watcher on the directory. If the file is invalid, keep the last good config and show an error banner plus a menu bar badge.
-- Writes are atomic (write to a temp file, then rename). Self-triggered change events are ignored.
+- Location: `$XDG_CONFIG_HOME/burrow/config.yaml` when `XDG_CONFIG_HOME` is set, otherwise `~/.config/burrow/config.yaml`. A missing file is created from a short starter template. If the file is a symlink (dotfiles), Burrow writes through it.
+- Codec: [Yams](https://github.com/jpsim/Yams) + `Codable`, with a schema `version` field. Migrations run on the parsed YAML node before decoding. Schema errors name the exact path, e.g. `projects[0].tunnels[2].local.to`. Defaults are left out when saving, and option keys are sorted so the output is stable.
+- Ids: any non-empty string (`bastion`), so hand-written files stay readable. Entries without an id get a UUID, and the file is written back so ids stay stable. Rewriting drops comments, as does any save from the app.
+- Validation: errors (duplicate ids, bad ports, empty names, relative `sshPath`) reject the file. Warnings (a tunnel pointing at an unknown machine, binding to all interfaces) load with the issue shown.
+- Live reload: an FSEvents watcher on the directory catches atomic renames and in-place writes. Reloads are skipped when the bytes haven't changed, which is also how Burrow ignores its own saves. If the file is invalid, Burrow keeps the last good config and shows the error in the menu (the icon badge comes in milestone 5).
+- Writes are atomic (write to a temp file, then rename).
+- Full annotated reference: [docs/config.sample.yaml](docs/config.sample.yaml), which a test decodes on every run.
 - Secrets are never written to YAML. Keychain items are keyed `burrow.<machineId>.password` / `.passphrase`.
 
 ## 4. SSH engine

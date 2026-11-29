@@ -1,13 +1,18 @@
 import AppKit
+import BurrowCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let configStore = ConfigStore()
     private let windowController = MainWindowController()
     private var statusItemController: StatusItemController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make()
+        configStore.load()
+        configStore.startWatching()
         statusItemController = StatusItemController(
+            configStore: configStore,
             onOpen: { [weak self] in self?.windowController.show() },
             onQuit: { NSApp.terminate(nil) }
         )

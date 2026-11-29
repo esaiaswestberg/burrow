@@ -1,0 +1,99 @@
+# Burrow configuration reference.
+#
+# Burrow reads ~/.config/burrow/config.yaml ($XDG_CONFIG_HOME/burrow/config.yaml
+# if XDG_CONFIG_HOME is set) and reloads it whenever the file changes. If the
+# file has an error, Burrow keeps the last good config and shows the error in
+# the menu bar.
+#
+# The file may be a symlink, e.g. into a dotfiles repo; Burrow writes through it.
+#
+# Ids: machines, projects and tunnels each have an `id`. Any text works
+# (`bastion`, `shop-db`), and tunnels refer to machines by id. Entries without
+# an id get a generated one, and Burrow then rewrites the file to store it.
+# Rewriting drops comments, so give entries ids yourself if you want to keep them.
+
+# Schema version. Optional; defaults to the current version (1).
+version: 1
+
+# Every preference is optional. The values shown are the defaults.
+preferences:
+  launchAtLogin: false
+  sshPath: /usr/bin/ssh          # must be an absolute path
+  notifications:
+    connection: true             # a machine lost or regained its connection
+    collisions: true             # tunnels skipped because their port was taken
+    auth: true                   # a password, passphrase or 2FA prompt failed
+  reconnect:
+    enabled: true
+    maxBackoffSeconds: 60        # longest wait between reconnect attempts
+  menuHotkey: ctrl+opt+b         # opens the menu bar menu; omit for none
+
+machines:
+  # A Host entry from ~/.ssh/config. User, port, keys and ProxyJump come from
+  # there; only auth, options and keepalive can be added here.
+  - id: bastion
+    name: Prod bastion
+    sshConfigAlias: prod-bastion
+
+  # A host defined entirely in Burrow.
+  - id: staging-db
+    name: Staging DB box
+    hostname: 10.0.4.12
+    user: deploy                 # optional; defaults to your ssh default
+    port: 22                     # optional; default 22
+    identityFile: ~/.ssh/id_ed25519
+    proxyJump: bastion-host      # optional; any ssh -J value
+    # How Burrow answers ssh's login prompts:
+    #   agent              ssh-agent or unencrypted keys (default)
+    #   keyWithPassphrase  ask for the key's passphrase, optionally save it in Keychain
+    #   password           ask for the password, optionally save it in Keychain
+    # 2FA / one-time-code prompts are always shown, whatever you pick.
+    auth: keyWithPassphrase
+    # Extra `ssh -o Key=Value` options.
+    options:
+      Compression: "yes"         # quote yes/no/on/off so YAML keeps them as text
+    # Overrides ServerAliveInterval / ServerAliveCountMax (default 15 / 3).
+    keepalive:
+      interval: 30
+      countMax: 4
+
+projects:
+  - id: shop
+    name: Shop backend
+    hotkey: ctrl+opt+1           # toggles this project; omit for none
+    hooks:
+      onUp: open http://localhost:8080   # runs once every enabled tunnel is up
+      onDown: echo "shop tunnels closed"
+    tunnels:
+      # local (-L): listen on this Mac, connect to `to` from the machine.
+      - id: shop-postgres
+        name: Postgres
+        machine: staging-db
+        local:
+          bind: 127.0.0.1        # optional; default is loopback only
+          port: 5432
+          to: db.internal:5432   # IPv6 targets use brackets: "[fd00::5]:5432"
+
+      # Disabled tunnels stay in the project but don't start with it.
+      - id: shop-redis
+        name: Redis
+        machine: staging-db
+        enabled: false
+        local:
+          port: 6379
+          to: localhost:6379
+
+      # remote (-R): listen on the machine, connect to `to` from this Mac.
+      - id: shop-webhooks
+        name: Webhook receiver
+        machine: bastion
+        remote:
+          port: 9000
+          to: localhost:3000
+
+      # dynamic (-D): a SOCKS proxy on this Mac that exits through the machine.
+      - id: shop-socks
+        name: SOCKS
+        machine: bastion
+        dynamic:
+          port: 1080
