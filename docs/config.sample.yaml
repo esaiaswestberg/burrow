@@ -27,6 +27,13 @@ preferences:
     enabled: true
     maxBackoffSeconds: 60        # longest wait between reconnect attempts
   menuHotkey: ctrl+opt+b         # opens the menu bar menu; omit for none
+  # Local HTTPS: serve ports on domains like https://shop.test (see `https:`
+  # on tunnels and `sites:` on projects below).
+  localHTTPS:
+    enabled: true
+    httpsPort: 443
+    httpRedirect: true           # also listen on httpPort and redirect to HTTPS
+    httpPort: 80
 
 machines:
   # A Host entry from ~/.ssh/config. User, port, keys and ProxyJump come from
@@ -110,3 +117,36 @@ projects:
         machine: bastion
         dynamic:
           port: 1080
+
+      # https: serve a local tunnel's port at https://<domain>/<path> on this
+      # Mac. Burrow resolves the name, provides a trusted certificate and
+      # proxies to the port, WebSockets included. Local tunnels only.
+      - id: shop-web
+        name: Storefront (Vite)
+        machine: staging-db
+        local:
+          port: 5173
+          to: localhost:5173
+        https:
+          domain: shop.test      # any name works; a real domain is hidden on
+                                 # this Mac while Burrow serves it, .test never is
+          hostHeader: localhost  # keep (default): the server sees Host: shop.test;
+                                 # localhost: it sees Host: localhost:5173
+      - id: shop-api
+        name: API
+        machine: staging-db
+        local:
+          port: 3000
+          to: localhost:3000
+        https:
+          domain: shop.test
+          path: /api             # longest matching prefix wins
+          stripPath: true        # forward /api/orders as /orders
+
+    # Ports on this Mac served over HTTPS while the project is on, no tunnel
+    # needed. Same fields as `https:`, plus the port.
+    sites:
+      - id: shop-tenants
+        name: Tenant previews
+        port: 4000
+        domain: "*.shop.test"    # a wildcard covers one label: acme.shop.test

@@ -6,15 +6,17 @@ public struct Preferences: Hashable, Sendable {
     public var reconnect: Reconnect
     /// Global hotkey that opens the menu bar menu, e.g. `ctrl+opt+b`.
     public var menuHotkey: String?
+    public var localHTTPS: LocalHTTPS
 
     public init(launchAtLogin: Bool = false, sshPath: String = "/usr/bin/ssh",
                 notifications: Notifications = Notifications(), reconnect: Reconnect = Reconnect(),
-                menuHotkey: String? = nil) {
+                menuHotkey: String? = nil, localHTTPS: LocalHTTPS = LocalHTTPS()) {
         self.launchAtLogin = launchAtLogin
         self.sshPath = sshPath
         self.notifications = notifications
         self.reconnect = reconnect
         self.menuHotkey = menuHotkey
+        self.localHTTPS = localHTTPS
     }
 
     public struct Notifications: Hashable, Sendable {
@@ -42,7 +44,7 @@ public struct Preferences: Hashable, Sendable {
 
 extension Preferences: Codable {
     private enum CodingKeys: String, CodingKey {
-        case launchAtLogin, sshPath, notifications, reconnect, menuHotkey
+        case launchAtLogin, sshPath, notifications, reconnect, menuHotkey, localHTTPS
     }
 
     public init(from decoder: any Decoder) throws {
@@ -53,6 +55,18 @@ extension Preferences: Codable {
         notifications = try c.decodeIfPresent(Notifications.self, forKey: .notifications) ?? defaults.notifications
         reconnect = try c.decodeIfPresent(Reconnect.self, forKey: .reconnect) ?? defaults.reconnect
         menuHotkey = try c.decodeIfPresent(String.self, forKey: .menuHotkey)
+        localHTTPS = try c.decodeIfPresent(LocalHTTPS.self, forKey: .localHTTPS) ?? defaults.localHTTPS
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(launchAtLogin, forKey: .launchAtLogin)
+        try c.encode(sshPath, forKey: .sshPath)
+        try c.encode(notifications, forKey: .notifications)
+        try c.encode(reconnect, forKey: .reconnect)
+        try c.encodeIfPresent(menuHotkey, forKey: .menuHotkey)
+        // Only written once changed, so existing files don't grow a new section.
+        if localHTTPS != LocalHTTPS() { try c.encode(localHTTPS, forKey: .localHTTPS) }
     }
 }
 

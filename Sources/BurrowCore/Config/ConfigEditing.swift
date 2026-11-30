@@ -34,7 +34,13 @@ extension BurrowConfig {
         }
     }
 
-    /// An id that isn't used by any machine, project or tunnel yet, based on
+    /// Every id in use: machines, projects, tunnels and sites share one namespace.
+    var allIDs: Set<EntityID> {
+        Set(machines.map(\.id) + projects.map(\.id)
+            + projects.flatMap { $0.tunnels.map(\.id) + $0.sites.map(\.id) })
+    }
+
+    /// An id that isn't used by any machine, project, tunnel or site yet, based on
     /// `preferred` (lowercased, spaces and odd characters turned into dashes).
     public func unusedID(preferring preferred: String) -> EntityID {
         let slug = preferred.lowercased()
@@ -45,7 +51,7 @@ extension BurrowConfig {
             }
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let base = slug.isEmpty ? "item" : slug
-        let taken = Set(machines.map(\.id) + projects.map(\.id) + projects.flatMap { $0.tunnels.map(\.id) })
+        let taken = allIDs
         var candidate = EntityID(rawValue: base)
         var counter = 2
         while taken.contains(candidate) {

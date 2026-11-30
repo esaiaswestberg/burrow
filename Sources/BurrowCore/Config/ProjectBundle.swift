@@ -87,8 +87,7 @@ public struct ProjectBundle: Codable, Sendable {
         }
 
         var project = bundle.project
-        let taken = Set(result.machines.map(\.id) + result.projects.map(\.id)
-            + result.projects.flatMap { $0.tunnels.map(\.id) })
+        let taken = result.allIDs
         if taken.contains(project.id) {
             project.id = result.unusedID(preferring: project.name)
         }
@@ -102,6 +101,10 @@ public struct ProjectBundle: Codable, Sendable {
                 tunnel.id = result.unusedID(preferring: tunnel.id.rawValue)
             }
             project.tunnels[index] = tunnel
+            result.upsert(project)
+        }
+        for index in project.sites.indices where taken.contains(project.sites[index].id) {
+            project.sites[index].id = result.unusedID(preferring: project.sites[index].id.rawValue)
             result.upsert(project)
         }
         return (result, report)

@@ -149,6 +149,9 @@ final class ProjectDraft {
     private(set) var isNew: Bool
     /// `host:port` text per local/remote tunnel.
     var targetTexts: [EntityID: String] = [:]
+    /// HTTPS settings set aside while a tunnel isn't local (only local
+    /// tunnels can have them), restored if it's switched back before saving.
+    private var setAsideHTTPS: [EntityID: HTTPSRoute] = [:]
 
     init(_ project: Project, isNew: Bool) {
         self.project = project
@@ -240,6 +243,12 @@ final class ProjectDraft {
         case .local: project.tunnels[index].kind = .local(bind: bind, port: port, target: target)
         case .remote: project.tunnels[index].kind = .remote(bind: bind, port: port, target: target)
         case .dynamic: project.tunnels[index].kind = .dynamic(bind: bind, port: port)
+        }
+        if kind == .local {
+            if project.tunnels[index].https == nil { project.tunnels[index].https = setAsideHTTPS.removeValue(forKey: id) }
+        } else if let https = project.tunnels[index].https {
+            setAsideHTTPS[id] = https
+            project.tunnels[index].https = nil
         }
         if kind != .dynamic, targetTexts[id] == nil { targetTexts[id] = target.description }
     }

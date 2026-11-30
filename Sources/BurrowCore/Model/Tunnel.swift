@@ -8,14 +8,17 @@ public struct Tunnel: Identifiable, Hashable, Sendable {
     /// Disabled tunnels stay in the project but aren't started with it.
     public var enabled: Bool
     public var kind: Kind
+    /// Serve this tunnel's local port over HTTPS on a domain. Local tunnels only.
+    public var https: HTTPSRoute?
 
     public init(id: EntityID = .generate(), name: String, machineID: EntityID,
-                enabled: Bool = true, kind: Kind) {
+                enabled: Bool = true, kind: Kind, https: HTTPSRoute? = nil) {
         self.id = id
         self.name = name
         self.machineID = machineID
         self.enabled = enabled
         self.kind = kind
+        self.https = https
     }
 
     public enum Kind: Hashable, Sendable {
@@ -45,7 +48,7 @@ public struct Tunnel: Identifiable, Hashable, Sendable {
 
 extension Tunnel: Codable {
     private enum CodingKeys: String, CodingKey {
-        case id, name, machine, enabled, local, remote, dynamic
+        case id, name, machine, enabled, local, remote, dynamic, https
     }
 
     private struct ForwardSpec: Codable {
@@ -60,6 +63,7 @@ extension Tunnel: Codable {
         name = try c.decode(String.self, forKey: .name)
         machineID = try c.decode(EntityID.self, forKey: .machine)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        https = try c.decodeIfPresent(HTTPSRoute.self, forKey: .https)
 
         let present = [CodingKeys.local, .remote, .dynamic].filter(c.contains)
         guard present.count == 1, let key = present.first else {
@@ -102,5 +106,6 @@ extension Tunnel: Codable {
         case let .dynamic(bind, port):
             try c.encode(ForwardSpec(bind: bind, port: port, to: nil), forKey: .dynamic)
         }
+        try c.encodeIfPresent(https, forKey: .https)
     }
 }

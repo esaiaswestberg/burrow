@@ -170,7 +170,8 @@ final class AuthIntegrationTests {
 
     @Test func cancelledLoginIsNotRetriedOnItsOwn() async throws {
         let presenter = ScriptedPresenter([.init(answer: "yes"), .cancel])
-        let (manager, _) = try await connect(presenter, timing: .init(healthInterval: .milliseconds(200), jitter: false, connectTimeout: .seconds(30)))
+        let (manager, _) = try await connect(presenter, timing: .init(healthInterval: .milliseconds(200), jitter: false, connectTimeout: .seconds(30)),
+                                             verbose: true)
         #expect(manager.machineStates["test"] == .failed("Login cancelled"))
         #expect(manager.nextAttempt(for: "test") == nil)
 
@@ -185,8 +186,8 @@ final class AuthIntegrationTests {
         await manager.waitUntilIdle()
         manager.setActive("p", true)
         await manager.waitUntilIdle()
-        #expect(manager.tunnelStates["t"] == .up)
-        #expect(presenter.kinds.last == "passphrase")
+        #expect(manager.tunnelStates["t"] == .up, transcript)
+        #expect(presenter.kinds.last == "passphrase", "\(presenter.kinds)")
         await manager.shutdown()
     }
 

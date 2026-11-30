@@ -349,3 +349,95 @@ Dependencies: Yams, KeyboardShortcuts, Sparkle. Nothing else.
 - **`0.0.0.0` binds** expose ports to the LAN. Show a warning in the editor.
 - **Building with only the Command Line Tools.** They ship no SwiftUI macro plugin, so with the macOS 27 SDK only `@State` and `#Preview` fail to compile (`@Bindable`, `@Binding`, `@FocusState`, `@Environment`, `@AppStorage`, `Table`, sheets and alerts all work; checked in milestone 8). View state that would be `@State` lives in the window's `@Observable` model instead, because an object created inside a view is rebuilt with it. swift-testing needs `-plugin-path …/host/plugins/testing`, which the Makefile adds. Installing Xcode removes both limits, and CI already uses Xcode.
 - **App Store** is out of scope. The sandbox is incompatible with spawning ssh and reading `~/.ssh`.
+
+## 12. Burrow 1.1: Local HTTPS
+
+Give a tunnel (or any local port) a domain such as `dev.prisgruvan.se`, and Burrow makes `https://dev.prisgruvan.se` work on this Mac: the name resolves to 127.0.0.1, a local proxy serves it over TLS with a certificate from Burrow's own trusted root, and forwards to the port. Same idea as Caddy, mkcert, Valet or puma-dev, but driven by Burrow's projects.
+
+### 12.1 Decisions
+
+| Area | Decision |
+|---|---|
+| Name resolution | Burrow runs a small DNS server on `127.0.0.1:53053` (unprivileged). For each configured domain it writes `/etc/resolver/<domain>` (`nameserver 127.0.0.1`, `port 53053`) once, with one admin prompt per new domain. Later changes need no prompt. |
+| Allowed names | Any domain, including real ones. The editor warns that a real domain is hidden on this Mac while it's configured. |
+| Routing | Domain plus optional path prefix (longest prefix wins, exact domain beats wildcard). Wildcards like `*.dev.prisgruvan.se` are supported. |
+| Targets | A local (`-L`) tunnel's port, or any port on this Mac (a dev server running locally). |
+| Host header | Per route: keep the real domain (default, with `X-Forwarded-Proto/Host/For`), or rewrite to `localhost:<port>` for servers that reject unknown hosts. |
+| Ports | HTTPS on 443 by default, configurable. HTTP on 80 redirects to HTTPS and can be turned off. Listeners on 127.0.0.1 and ::1; never on the LAN. |
+| Root certificate | P-256 root generated on first use, private key non-exportable in the login Keychain. Unrestricted (no name constraints), by choice: fewer prompts, at the cost of a bigger impact if the key leaked. Trusted for the user with one password prompt. |
+| Leaf certificates | One per domain (wildcards included), issued on demand, valid 90 days, renewed at 60. Kept in memory and cached in Keychain. |
+| Other trust stores | Firefox: check that it uses the macOS trust store and say how to turn it on. Node/Bun/Deno: show the `NODE_EXTRA_CA_CERTS` / `DENO_CERT` lines to copy. curl/Python and others: export the root as PEM, plus a bundle of the system roots and Burrow's, at a stable path in `~/Library/Application Support/Burrow/`. |
+| Protocols (v1) | HTTP/1.1 and HTTP/2 to the browser (ALPN), WebSockets, server-sent events and other streaming without buffering. Upstream is HTTP/1.1 to the port. |
+| When unreachable | A Burrow status page: which project and port the domain belongs to, why it's down (project off, tunnel failed, server not answering), refreshing itself until it's back. |
+| Config UI | An optional HTTPS section on each local tunnel (domain, path, strip prefix, Host header). Each project also gets a "Local sites" list for plain local ports. |
+| Rollout | Burrow 1.1, on by default: the first time a domain is added, a short setup sheet explains and triggers the two prompts (trust the root, write the resolver file). Nothing is touched before that. |
+
+### 12.2 Config
+
+```yaml
+preferences:
+  localHTTPS:
+    enabled: true
+    httpsPort: 443
+    httpRedirect: true           # listen on 80 and redirect to HTTPS
+
+projects:
+  - id: prisgruvan
+    tunnels:
+      - id: frontend
+        machine: lola
+        local: { port: 5174, to: localhost:5174 }
+        https:
+          domain: dev.prisgruvan.se
+          hostHeader: keep         # keep | localhost
+      - id: backend
+        machine: lola
+        local: { port: 3000, to: localhost:3000 }
+        https:
+          domain: dev.prisgruvan.se
+          path: /api
+          stripPath: false         # forward /api/x as /x when true
+    sites:                         # plain local ports, no tunnel
+      - domain: "*.tenants.prisgruvan.test"
+        port: 4000
+```
+
+Validation: the same domain and path claimed twice among active projects is a conflict, handled like port collisions (the first activated wins, the rest are skipped with a warning). Invalid names, ports and wildcards in the wrong place are errors.
+
+### 12.3 Components
+
+- **`LocalCA`** (BurrowCore): creates the root with swift-certificates and Security, stores the key in Keychain, sets user trust (`SecTrustSettingsSetTrustSettings`), issues leaf certificates (SAN, `serverAuth`, 90 days), and exports PEM and the combined bundle. "Remove everything" in Settings untrusts and deletes the root, the leaf certificates and the resolver files.
+- **`LocalDNS`**: UDP and TCP on 127.0.0.1:53053. Answers A `127.0.0.1` and AAAA `::1` for configured names (and wildcard matches). Other names under a resolver domain are forwarded to the system's upstream DNS, so real neighbours like `www.dev.prisgruvan.se` keep working.
+- **`ResolverFiles`**: writes and removes `/etc/resolver/*` with an admin prompt (no privileged helper). Removing a domain batches the cleanup into one prompt.
+- **`HTTPSProxy`**: SwiftNIO with swift-nio-ssl (SNI picks the certificate; ALPN offers h2 and http/1.1), swift-nio-http2, and WebSocket upgrades that switch to raw byte piping. Streams both ways with backpressure. Serves the status page and the HTTP→HTTPS redirect.
+- **`RouteTable`**: built from config and tunnel states. Routes go live when their tunnel is up; other routes show the status page.
+- **UI**: the HTTPS section in the tunnel card with an "Open" button; "Open https://…" items in the menu's project entries; a Domain column in Port Overview; a "Local HTTPS" section in Settings (on/off, ports, root status, trust helpers, Remove everything); the first-use setup sheet.
+
+### 12.4 Milestones
+
+11. **Model and routing.** Config schema, validation and conflicts, `RouteTable` with path and wildcard matching.
+    - Model: `HTTPSRoute` on `Tunnel.https`, `LocalSite` in `Project.sites` (the route's fields sit at the site's level in YAML), `Preferences.localHTTPS` (written only once changed). Sites share the id namespace with tunnels.
+    - Domains (`DomainName`): ASCII only (punycode for others), at least two labels, a wildcard only as the whole first label and covering exactly one label, like certificates. `.test`, `.localhost`, `.example`, `.invalid`, `.internal` and `home.arpa` count as reserved; other names get the "may be a real site" warning, and `.local` a Bonjour warning.
+    - Validation: errors for bad domains and paths, `https:` on remote or dynamic tunnels, bad proxy ports, and sites pointing at the proxy's own port; warnings for duplicate routes within a project and tunnels listening on the proxy's ports (only while any route exists and Local HTTPS is on).
+    - `RouteTable`: one route per normalized domain and path. Active projects win in activation order, then inactive ones in file order (kept for the status page); losing active routes are listed as conflicts. Matching uses the host's own routes if it has any, otherwise a matching wildcard's, then the longest whole-segment path prefix. Upstream is the tunnel's bind address, with wildcards and `localhost` meaning 127.0.0.1.
+    - The project editor sets a tunnel's HTTPS settings aside when it's switched away from Local, and restores them if it's switched back, so saving never fails on a route the editor can't show yet.
+12. **Local CA.** Root and leaf certificates, Keychain storage, user trust, PEM and bundle export.
+13. **Proxy.** NIO listeners, TLS with SNI, HTTP/2, WebSockets, streaming, status page, redirect, port-in-use errors.
+14. **DNS.** The DNS server, resolver files, the setup sheet and Remove everything.
+15. **UI and release.** Tunnel HTTPS section, menu links, Port Overview, Settings and trust helpers, docs, Burrow 1.1.
+
+### 12.5 Testing
+
+- **Unit:** route matching (paths, wildcards, conflicts); DNS packet encoding and decoding; certificate contents (SAN, EKU, validity) checked with `SecTrust` against the test root as a custom anchor; config round-trips.
+- **Integration:** the proxy against a local HTTP, WebSocket and SSE test server, using a throwaway root as the anchor, so tests never change system trust or `/etc/resolver`. The DNS server queried with `dig @127.0.0.1 -p 53053`.
+- **Manual:** Safari, Chrome and Firefox; Vite hot reload over WSS; the setup sheet and Remove everything; port 443 taken by another app.
+
+### 12.6 Risks
+
+- **Real domains go dark while Burrow isn't running.** The resolver file stays, but nothing answers on 53053, so the real `dev.prisgruvan.se` doesn't resolve on this Mac until Burrow starts or the domain is removed. The editor's warning says so.
+- **Browsers with their own DNS-over-HTTPS** (Chrome or Firefox with a custom provider) skip `/etc/resolver`, so the domain resolves to the real site. Detect where possible and document.
+- **An unrestricted trusted root** can sign for any site; its key is non-exportable, and Remove everything undoes the trust in one step.
+- **Port 443 contention** with Docker, Valet, Caddy and similar; reported with the process holding it, as for tunnels.
+- **Dev servers rejecting the Host header** (Vite's `allowedHosts`, Next's dev origins): the status page and log recognise the typical 403 and suggest the Host header switch.
+- **Admin prompts without a helper:** writing `/etc/resolver` via an admin prompt from a hardened-runtime app must be verified early in milestone 14; a privileged helper (`SMAppService` daemon) is the fallback.
+- **Dependencies** grow beyond §8's list: swift-nio, swift-nio-ssl, swift-nio-http2, swift-certificates and swift-crypto.

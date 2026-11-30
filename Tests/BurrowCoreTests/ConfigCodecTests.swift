@@ -33,8 +33,15 @@ import Testing
             .local(bind: nil, port: 6379, target: .init(host: "localhost", port: 6379)),
             .remote(bind: nil, port: 9000, target: .init(host: "localhost", port: 3000)),
             .dynamic(bind: nil, port: 1080),
+            .local(bind: nil, port: 5173, target: .init(host: "localhost", port: 5173)),
+            .local(bind: nil, port: 3000, target: .init(host: "localhost", port: 3000)),
         ])
-        #expect(shop.tunnels.map(\.enabled) == [true, false, true, true])
+        #expect(shop.tunnels.map(\.enabled) == [true, false, true, true, true, true])
+        #expect(shop.tunnels[4].https == HTTPSRoute(domain: "shop.test", hostHeader: .localhost))
+        #expect(shop.tunnels[5].https == HTTPSRoute(domain: "shop.test", path: "/api", stripPath: true))
+        #expect(shop.sites == [LocalSite(id: "shop-tenants", name: "Tenant previews", port: 4000,
+                                         route: HTTPSRoute(domain: "*.shop.test"))])
+        #expect(config.preferences.localHTTPS == .init())
         #expect(shop.tunnels[2].machineID == "bastion")
     }
 

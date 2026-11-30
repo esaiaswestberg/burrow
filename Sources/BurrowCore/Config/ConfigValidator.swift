@@ -38,12 +38,45 @@ public enum ConfigValidator {
         func error(_ path: String, _ message: String) { issues.append(.init(.error, path, message)) }
         func warning(_ path: String, _ message: String) { issues.append(.init(.warning, path, message)) }
 
+        func checkRoute(_ route: HTTPSRoute, _ path: String) {
+            if let problem = DomainName.problem(route.domain) {
+                error("\(path).domain", problem)
+            } else if DomainName.base(route.domain).hasSuffix(".local") {
+                warning("\(path).domain", ".local names belong to Bonjour on the local network; use .test instead")
+            } else if DomainName.mayBeReal(route.domain) {
+                warning("\(path).domain",
+                        "\(DomainName.normalize(route.domain)) may be a real site; this Mac can't reach the real one while Burrow serves it. A .test name avoids that.")
+            }
+            if let problem = HTTPSRoute.pathProblem(route.path) {
+                error("\(path).path", problem)
+            }
+        }
+
         let prefs = config.preferences
         if !prefs.sshPath.hasPrefix("/") {
             error("preferences.sshPath", "must be an absolute path, e.g. /usr/bin/ssh")
         }
         if prefs.reconnect.maxBackoffSeconds < 1 {
             error("preferences.reconnect.maxBackoffSeconds", "must be at least 1")
+        }
+        let https = prefs.localHTTPS
+        if !validPorts.contains(https.httpsPort) {
+            error("preferences.localHTTPS.httpsPort", "\(https.httpsPort) is not a valid port (1–65535)")
+        }
+        if !validPorts.contains(https.httpPort) {
+            error("preferences.localHTTPS.httpPort", "\(https.httpPort) is not a valid port (1–65535)")
+        }
+        if https.httpRedirect, https.httpPort == https.httpsPort {
+            error("preferences.localHTTPS.httpPort", "must differ from httpsPort (\(https.httpsPort))")
+        }
+        // The proxy's own ports, while any domain is configured.
+        let hasRoutes = config.projects.contains { project in
+            project.tunnels.contains { $0.https != nil } || !project.sites.isEmpty
+        }
+        var proxyPorts: [Int: String] = [:]
+        if https.enabled, hasRoutes {
+            proxyPorts[https.httpsPort] = "Burrow's HTTPS port"
+            if https.httpRedirect { proxyPorts[https.httpPort] = "Burrow's HTTP redirect port" }
         }
 
         // Hotkeys: a bad one is ignored (warning), and two can't share a combination.
@@ -158,10 +191,59 @@ public enum ConfigValidator {
                     warning("\(path).\(kindKey).bind",
                             "localhost binds 127.0.0.1 and ::1, which can hide a busy port; use 127.0.0.1")
                 }
+                if kindKey != "remote", let owner = proxyPorts[port] {
+                    warning("\(path).\(kindKey).port", "\(port) is \(owner); only one of them can listen on it")
+                }
+
+                if let route = tunnel.https {
+                    if kindKey != "local" {
+                        error("\(path).https", "only local tunnels can be served over HTTPS")
+                    }
+                    checkRoute(route, "\(path).https")
+                }
+            }
+
+            for (s, site) in project.sites.enumerated() {
+                let path = "\(projectPath).sites[\(s)]"
+                if let first = tunnelIDs[site.id] {
+                    error("\(path).id", "\"\(site.id)\" is already used by \(first)")
+                } else {
+                    tunnelIDs[site.id] = path
+                }
+                if !validPorts.contains(site.port) {
+                    error("\(path).port", "\(site.port) is not a valid port (1–65535)")
+                } else if let owner = proxyPorts[site.port] {
+                    error("\(path).port", "\(site.port) is \(owner), so the site would point at Burrow itself")
+                }
+                checkRoute(site.route, path)
+            }
+
+            // Two routes for the same domain and path: only the first is served.
+            var routes: [String: String] = [:]
+            for (owner, route, path, enabled) in Self.routes(of: project, projectPath: projectPath) where enabled {
+                let key = route.displayName
+                if let first = routes[key] {
+                    warning(path, "\(key) is also served by \(first); only the first is used")
+                } else {
+                    routes[key] = owner
+                }
             }
         }
 
         return issues
+    }
+
+    /// A project's HTTPS routes in file order, with a readable owner name and
+    /// the issue path of each.
+    static func routes(of project: Project, projectPath: String)
+        -> [(owner: String, route: HTTPSRoute, path: String, enabled: Bool)] {
+        let fromTunnels = project.tunnels.enumerated().compactMap { t, tunnel in
+            tunnel.https.map { ("\(tunnel.name) (tunnels[\(t)])", $0, "\(projectPath).tunnels[\(t)].https", tunnel.enabled) }
+        }
+        let fromSites = project.sites.enumerated().map { s, site in
+            ("\(site.displayName) (sites[\(s)])", site.route, "\(projectPath).sites[\(s)]", site.enabled)
+        }
+        return fromTunnels + fromSites
     }
 }
 
