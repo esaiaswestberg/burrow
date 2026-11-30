@@ -16,10 +16,11 @@
 	<string>Burrow</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<!-- Both set by scripts/bundle.sh. -->
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
@@ -30,5 +31,12 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>MIT License</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<!-- Sparkle. scripts/bundle.sh removes both unless VERSION is set, so dev builds don't update. -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/esaiaswestberg/burrow/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>4Y0Y0omCUoN2bmIXXVhUBHE4Q/wc/sMhFWOOtFlKKZ8=</string>
 </dict>
 </plist>

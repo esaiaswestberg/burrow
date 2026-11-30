@@ -1,3 +1,4 @@
+import AppKit
 import BurrowCore
 import SwiftUI
 
@@ -24,7 +25,10 @@ struct OnboardingView: View {
 
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("Welcome to Burrow", systemImage: "hare.fill").font(.title2.bold())
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56)
+                Text("Welcome to Burrow").font(.title2.bold())
+            }
             Text("Burrow keeps your SSH tunnels one click away. You set up **machines** (the SSH hosts to go through) and **projects** (sets of ports to forward), then turn projects on and off from the menu bar.")
             Text("Burrow uses your Mac's own ssh, so your keys, ssh-agent and ~/.ssh/config work as they do in Terminal.")
                 .foregroundStyle(.secondary)

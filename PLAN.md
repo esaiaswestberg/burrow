@@ -324,6 +324,13 @@ Dependencies: Yams, KeyboardShortcuts, Sparkle. Nothing else.
 8. **Main window.** Projects and Machines editors with inline collision markers, ssh config import, Test connection, Port overview, Logs.
 9. **Polish features.** Preferences, launch at login, notifications, global hotkeys, hooks, import/export, onboarding.
 10. **Release.** App icon and menu bar glyphs, Developer ID signing, notarization in CI, DMG, Sparkle appcast, Homebrew cask, README and docs, MIT LICENSE.
+    - Icon and glyphs are drawn in code (a hare in a burrow) and rendered to every size, so they're easy to replace.
+    - Pushing a version tag (`v1.0.0`) runs the release workflow: build, Developer ID sign, notarize and staple, DMG, GitHub Release, Sparkle appcast, cask update.
+    - The cask lives in our own tap, `esaiaswestberg/homebrew-burrow`: `brew install --cask esaiaswestberg/burrow/burrow`.
+    - Minimum macOS stays 14.
+    - Needs from the maintainer (Apple Developer Program member): the Developer ID Application certificate as a .p12 and its password, an App Store Connect API key for notarization, a backup of the Sparkle EdDSA private key, and a token that can push to the tap. All stored as GitHub secrets; docs/releasing.md walks through each.
+    - Sparkle's feed is `releases/latest/download/appcast.xml`, a release asset, so no web hosting is needed. Dev builds (no `VERSION`) ship without the feed and key and never update.
+    - Sparkle's XPC services are removed from the bundle: they're only needed by sandboxed apps.
 
 ## 10. Testing strategy
 - **Unit:**

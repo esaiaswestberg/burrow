@@ -69,14 +69,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     static func icon(active: Bool, badge: Badge?, description: String) -> NSImage? {
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-        guard let symbol = NSImage(systemSymbolName: active ? "hare.fill" : "hare", accessibilityDescription: description)?
-            .withSymbolConfiguration(config)
-        else { return nil }
-        guard let badge else {
-            symbol.isTemplate = true
-            return symbol
-        }
+        let symbol = BurrowGlyph.image(active: active, accessibilityDescription: description)
+        guard let badge else { return symbol }
 
         // A template image can't carry colour, so draw the hare in the menu
         // bar's label colour ourselves (resolved per appearance at draw time),
@@ -161,6 +155,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let settings = action("Settings…", #selector(openSettings))
         settings.keyEquivalent = ","
         menu.addItem(settings)
+        if Updater.shared.isAvailable {
+            let update = NSMenuItem(title: "Check for Updates…", action: #selector(Updater.checkForUpdates(_:)), keyEquivalent: "")
+            update.target = Updater.shared
+            menu.addItem(update)
+        }
         let quit = action("Quit Burrow", #selector(quitBurrow))
         quit.keyEquivalent = "q"
         menu.addItem(quit)

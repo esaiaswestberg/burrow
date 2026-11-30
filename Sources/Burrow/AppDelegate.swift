@@ -18,6 +18,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let activeProjectsKey = "activeProjects"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Before the menus, which only offer updates when this build can update.
+        Updater.shared.start()
+        // Quit requests from macOS (the Dock, logout, restart) go through the
+        // same path as the Quit menu items, so an open sheet can't block them.
+        NSAppleEventManager.shared().setEventHandler(
+            self, andSelector: #selector(handleQuitEvent(_:withReply:)),
+            forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEQuitApplication))
         NSApp.mainMenu = MainMenu.make()
         configStore.load()
         configStore.startWatching()
@@ -58,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tunnelManager: tunnelManager,
             onOpen: { [weak self] in self?.windowController.show() },
             onSettings: { [weak self] in self?.preferencesController.show() },
-            onQuit: { NSApp.terminate(nil) }
+            onQuit: { AppDelegate.quit() }
         )
         applyPreferences()
 
@@ -104,6 +111,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             logs.add(.error, "Couldn't start the prompt handler: \(error)")
             return nil
         }
+    }
+
+    /// Quits even while a sheet is open (the welcome guide, an import, an
+    /// alert): AppKit refuses to terminate an app with an attached sheet.
+    static func quit() {
+        for window in NSApp.windows {
+            while let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+        }
+        NSApp.terminate(nil)
+    }
+
+    @objc func quit(_ sender: Any?) {
+        Self.quit()
+    }
+
+    @objc private func handleQuitEvent(_ event: NSAppleEventDescriptor, withReply reply: NSAppleEventDescriptor) {
+        Self.quit()
     }
 
     /// Close every tunnel before quitting, so no ssh processes are left behind.

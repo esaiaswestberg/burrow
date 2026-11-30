@@ -20,6 +20,11 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Check release scripts
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done
+          python3 -m py_compile scripts/make-appcast.py
+
       - name: Build
         run: swift build
 

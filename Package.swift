@@ -10,12 +10,16 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/jpsim/Yams.git", from: "6.2.2"),
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
     ],
     targets: [
         // UI-free logic: models, config, SSH engine, collision detection.
         .target(name: "BurrowCore", dependencies: ["Yams", "AskpassShared"]),
         // The menu bar app. Assembled into Burrow.app by scripts/bundle.sh.
-        .executableTarget(name: "Burrow", dependencies: ["BurrowCore"]),
+        .executableTarget(name: "Burrow", dependencies: [
+            "BurrowCore",
+            .product(name: "Sparkle", package: "Sparkle"),
+        ]),
         // Message types shared by the app and the askpass helper (no dependencies).
         .target(name: "AskpassShared"),
         // ssh's SSH_ASKPASS program; forwards prompts to the app. Shipped in Contents/MacOS.

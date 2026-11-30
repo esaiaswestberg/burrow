@@ -25,6 +25,11 @@ enum MainMenu {
         let menu = NSMenu(title: "Burrow")
         menu.addItem(withTitle: "About Burrow",
                      action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        if Updater.shared.isAvailable {
+            let update = menu.addItem(withTitle: "Check for Updates…",
+                                      action: #selector(Updater.checkForUpdates(_:)), keyEquivalent: "")
+            update.target = Updater.shared
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Settings…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: ",")
         menu.addItem(.separator())
@@ -34,7 +39,7 @@ enum MainMenu {
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         menu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Burrow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Burrow", action: #selector(AppDelegate.quit(_:)), keyEquivalent: "q")
         return menu
     }
 

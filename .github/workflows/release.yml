@@ -1,0 +1,157 @@
+name: Release
+
+# Pushing a version tag (v1.2.0) builds, signs, notarizes and publishes Burrow:
+# a DMG and appcast on a GitHub Release, and an updated cask in the tap.
+# Tags with a suffix (v1.2.0-beta.1) become pre-releases: no cask update, and
+# Sparkle's feed (releases/latest/…) keeps pointing at the last full release.
+# Setup: docs/releasing.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    env:
+      DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+      DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+      NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+      NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+      SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+      TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check secrets
+        run: |
+          missing=()
+          for name in DEVELOPER_ID_P12 DEVELOPER_ID_P12_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID \
+                      SPARKLE_PRIVATE_KEY TAP_GITHUB_TOKEN; do
+            [[ -n "${!name}" ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing repository secrets: ${missing[*]}. See docs/releasing.md."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # The build number is the commit count.
+
+      - name: Version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME isn't a version like v1.2.0 or v1.2.0-beta.1"
+            exit 1
+          fi
+          PRERELEASE=false
+          [[ "$VERSION" == *-* ]] && PRERELEASE=true
+          {
+            echo "VERSION=$VERSION"
+            echo "BUILD_NUMBER=$(git rev-list --count HEAD)"
+            echo "PRERELEASE=$PRERELEASE"
+          } >> "$GITHUB_ENV"
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Test
+        run: swift test
+
+      - name: Import signing certificate
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "$DEVELOPER_ID_P12" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$KEYCHAIN" -P "$DEVELOPER_ID_P12_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          # Apple's intermediate, which links Developer ID certificates to the
+          # root. Not every runner image has it, and codesign needs the chain.
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN" || true
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/developer-id.p12"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "::error::DEVELOPER_ID_P12 has no Developer ID Application identity"
+            exit 1
+          fi
+          echo "Signing as $IDENTITY"
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Notary key
+        run: |
+          echo "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary-key.p8"
+          echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary-key.p8" >> "$GITHUB_ENV"
+
+      - name: Build and sign Burrow.app
+        run: UNIVERSAL=1 scripts/bundle.sh release
+
+      - name: Notarize the app
+        run: scripts/notarize.sh build/Burrow.app
+
+      - name: Make and notarize the DMG
+        run: |
+          DMG="build/Burrow-$VERSION.dmg"
+          scripts/make-dmg.sh build/Burrow.app "$DMG"
+          scripts/notarize.sh "$DMG"
+          spctl --assess --type open --context context:primary-signature --verbose "$DMG"
+          echo "DMG=$DMG" >> "$GITHUB_ENV"
+
+      - name: Draft the GitHub release
+        run: |
+          FLAGS=(--draft --title "Burrow $VERSION" --generate-notes --verify-tag)
+          [[ "$PRERELEASE" == true ]] && FLAGS+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" "$DMG" "${FLAGS[@]}"
+          gh release view "$GITHUB_REF_NAME" --json body --jq .body > build/notes.md
+
+      - name: Sparkle appcast
+        run: |
+          SPARKLE_VERSION="$(python3 -c 'import json; print(next(p["state"]["version"] for p in json.load(open("Package.resolved"))["pins"] if p["identity"] == "sparkle"))')"
+          mkdir -p "$RUNNER_TEMP/sparkle"
+          gh release download "$SPARKLE_VERSION" --repo sparkle-project/Sparkle \
+            --pattern "Sparkle-$SPARKLE_VERSION.tar.xz" --dir "$RUNNER_TEMP/sparkle"
+          tar -xf "$RUNNER_TEMP/sparkle/Sparkle-$SPARKLE_VERSION.tar.xz" -C "$RUNNER_TEMP/sparkle"
+          echo "$SPARKLE_PRIVATE_KEY" > "$RUNNER_TEMP/sparkle-key.txt"
+          scripts/make-appcast.py --dmg "$DMG" --version "$VERSION" --build "$BUILD_NUMBER" \
+            --sign-update "$RUNNER_TEMP/sparkle/bin/sign_update" --key-file "$RUNNER_TEMP/sparkle-key.txt" \
+            --notes build/notes.md --output build/appcast.xml
+          rm "$RUNNER_TEMP/sparkle-key.txt"
+          gh release upload "$GITHUB_REF_NAME" build/appcast.xml
+
+      - name: Publish the release
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+
+      - name: Update the Homebrew cask
+        if: env.PRERELEASE == 'false'
+        run: |
+          git clone "https://x-access-token:$TAP_GITHUB_TOKEN@github.com/esaiaswestberg/homebrew-burrow.git" "$RUNNER_TEMP/tap"
+          mkdir -p "$RUNNER_TEMP/tap/Casks"
+          scripts/make-cask.sh "$VERSION" "$DMG" > "$RUNNER_TEMP/tap/Casks/burrow.rb"
+          cd "$RUNNER_TEMP/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/burrow.rb
+          git commit -m "burrow $VERSION"
+          git push
+
+      - name: Clean up
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/notary-key.p8" "$RUNNER_TEMP/sparkle-key.txt"

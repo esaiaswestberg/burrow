@@ -12,6 +12,10 @@ final class PreferencesModel {
     var problem: String?
     /// Bumped to re-read the login item status after changing it.
     var loginItemRevision = 0
+    /// Mirrors Sparkle's own setting (kept in UserDefaults, not the config file).
+    var checksForUpdates = Updater.shared.automaticallyChecks {
+        didSet { Updater.shared.automaticallyChecks = checksForUpdates }
+    }
 
     init(store: ConfigStore, logs: LogStore) {
         self.store = store
@@ -56,6 +60,13 @@ struct PreferencesView: View {
                     HotkeyField(id: "menu", value: prefs.menuHotkey,
                                 onChange: { value in model.update { $0.menuHotkey = value } },
                                 failure: HotkeyCenter.shared.failures["the Burrow menu"])
+                }
+                if Updater.shared.isAvailable {
+                    HStack {
+                        Toggle("Check for updates automatically", isOn: $model.checksForUpdates)
+                        Spacer()
+                        Button("Check Now") { Updater.shared.checkForUpdates(nil) }
+                    }
                 }
             }
 
