@@ -58,7 +58,13 @@ public struct SSHCommandBuilder: Sendable {
     /// Precedence, highest first: Burrow's fixed options, the machine's
     /// `keepalive`, its `options`, Burrow's defaults, then ~/.ssh/config.
     public func masterArguments() -> [String] {
-        var args = ["-M", "-N", "-S", controlPath]
+        ["-M", "-N", "-S", controlPath] + hostArguments()
+    }
+
+    /// Options, connection flags and the destination: everything that says
+    /// how to reach the machine. Also used for `ssh -G` and connection tests.
+    public func hostArguments(leading: [(String, String)] = []) -> [String] {
+        var args: [String] = []
         var seen: Set<String> = []
         func option(_ key: String, _ value: String) {
             // Compare case-insensitively, like ssh does.
@@ -66,6 +72,7 @@ public struct SSHCommandBuilder: Sendable {
             args += ["-o", "\(key)=\(value)"]
         }
 
+        for (key, value) in leading { option(key, value) }
         for (key, value) in Self.fixedOptions { option(key, value) }
         if !interactive { option("BatchMode", "yes") }
         if let keepalive = machine.keepalive {
@@ -85,6 +92,17 @@ public struct SSHCommandBuilder: Sendable {
         }
         args.append(destination)
         return args
+    }
+
+    /// A one-off login that runs `true` and exits, without touching any
+    /// running master. VERBOSE logging includes "Authenticated to …", which
+    /// tells a successful login apart from a refused command.
+    public func testArguments() -> [String] {
+        ["-T"] + hostArguments(leading: [
+            ("ControlMaster", "no"),
+            ("ControlPath", "none"),
+            ("LogLevel", "VERBOSE"),
+        ]) + ["true"]
     }
 
     /// Arguments for a short-lived mux client talking to the running master.

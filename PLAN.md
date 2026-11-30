@@ -231,13 +231,22 @@ The scan of listening sockets uses libproc (`proc_listallpids`, `PROC_PIDLISTFDS
 - The menu rebuilds live from `@Observable` state through `menuNeedsUpdate` / `NSMenuDelegate`.
 
 ### 7.2 Main window (SwiftUI `NavigationSplitView`)
-- **Sidebar:** Projects, Machines, Port Overview, Logs. Preferences opens as a separate Settings scene.
-- **Project detail:** name, hotkey, hooks, and a table of tunnels (type, name, machine picker, bind, ports, target, enabled) with inline collision markers. Includes activate/deactivate.
-- **Machine detail:** source picker ("From ~/.ssh/config" vs "Manual"), fields, auth method, extra options key/value editor, "Test connection", resolved `ssh -G` view, and Keychain "Forget saved secret".
-- **Logs:** per-machine ssh stderr plus Burrow events, filterable, with copy/export.
-- **Preferences:** launch at login, notifications per category, reconnect policy, ssh binary path, global menu hotkey, config folder ("Reveal in Finder").
-- **Onboarding (first run):** import hosts from `~/.ssh/config` (multi-select) → create a first project → toggle it from the menu bar.
-- **Dock policy:** `.accessory` normally, switching to `.regular` while the main window is open and back when it closes.
+- **Sidebar:** Projects and Machines (each with a status dot and a context menu: turn on/off, delete), then Port Overview and Logs. "+" in the toolbar and the File menu (⌘N, ⇧⌘N) add projects and machines, or import from `~/.ssh/config`.
+- **Editing model:** each editor works on a draft copy and nothing is written until **Save** (⌘S). Typing a port into an active project shouldn't reconnect on every keystroke. Switching items or closing the window with unsaved changes asks Save / Discard / Cancel. The draft is validated live, and errors disable Save ("Fix the errors to save").
+- **Project editor:**
+  - Name, an **Active** switch with status, and hooks.
+  - One card per tunnel: enable switch, name, type, machine, bind, port and target (typed as text, parsed on save), reorder (earlier wins port clashes) and remove, plus a plain-language sentence of what it does.
+  - Markers under each card: validator errors and warnings, another program holding the port right now (libproc scan every 2 s, ignoring Burrow's own ssh), and why it's skipped or failed when the project is on.
+- **Machine editor:**
+  - Status; "host in ~/.ssh/config" (with a picker of aliases and a warning if the alias isn't there) or manual host, user, port, key file (Choose… opens ~/.ssh) and jump host.
+  - Login method, "Forget Saved Secrets" when Keychain holds some, and **Test Connection**. It does a one-off login with the unsaved settings through the same prompts and reports e.g. "Logged in using publickey".
+  - Keepalive and ssh options rows.
+  - "What ssh will use" (`ssh -G`, refreshed as you type).
+- **Port Overview:** a sortable table of every tunnel: port, where it listens, tunnel, project, machine, target, live status and notes (same port in other projects, current owner, skip or failure reasons).
+- **Logs:** filter by machine or Burrow, warnings only, search, Copy; follows new lines.
+- **Delete** asks first and says what breaks ("2 tunnels use this machine…"). Deleting a machine also removes its Keychain secrets, and deleting an active project closes its tunnels first.
+- **Preferences** and **Onboarding** arrive in milestone 9.
+- **Dock policy:** `.accessory` normally, switching to `.regular` while the main window or a prompt is open.
 
 ### 7.3 Notifications (UserNotifications)
 - A machine lost or restored its connection (connection drops are debounced so a quick blip doesn't notify)
@@ -307,5 +316,5 @@ Dependencies: Yams, KeyboardShortcuts, Sparkle. Nothing else.
 - **Remote collisions** can only be detected reactively, when `-O forward` fails.
 - **Bind-test race:** a port can be taken between the probe and ssh's bind. `ExitOnForwardFailure` and `-O forward` errors catch this, and it's reported the same way.
 - **`0.0.0.0` binds** expose ports to the LAN. Show a warning in the editor.
-- **Building with only the Command Line Tools.** They ship no SwiftUI macro plugin, so with the macOS 27 SDK `@State` and `#Preview` don't compile locally. Views take `@Observable` models (Observation macros do ship) and use explicit `Binding(get:set:)`. swift-testing needs `-plugin-path …/host/plugins/testing`, which the Makefile adds. Installing Xcode removes both limits, and CI already uses Xcode.
+- **Building with only the Command Line Tools.** They ship no SwiftUI macro plugin, so with the macOS 27 SDK only `@State` and `#Preview` fail to compile (`@Bindable`, `@Binding`, `@FocusState`, `@Environment`, `@AppStorage`, `Table`, sheets and alerts all work; checked in milestone 8). View state that would be `@State` lives in the window's `@Observable` model instead, because an object created inside a view is rebuilt with it. swift-testing needs `-plugin-path …/host/plugins/testing`, which the Makefile adds. Installing Xcode removes both limits, and CI already uses Xcode.
 - **App Store** is out of scope. The sandbox is incompatible with spawning ssh and reading `~/.ssh`.

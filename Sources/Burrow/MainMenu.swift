@@ -7,6 +7,7 @@ enum MainMenu {
     static func make() -> NSMenu {
         let main = NSMenu()
         main.addItem(submenu(appMenu()))
+        main.addItem(submenu(fileMenu()))
         main.addItem(submenu(editMenu()))
         let window = windowMenu()
         main.addItem(submenu(window))
@@ -32,6 +33,19 @@ enum MainMenu {
         menu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Burrow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        return menu
+    }
+
+    /// Sent up the responder chain to the AppDelegate.
+    private static func fileMenu() -> NSMenu {
+        let menu = NSMenu(title: "File")
+        menu.addItem(withTitle: "New Project", action: #selector(AppDelegate.newProject(_:)), keyEquivalent: "n")
+        let machine = menu.addItem(withTitle: "New Machine", action: #selector(AppDelegate.newMachine(_:)), keyEquivalent: "n")
+        machine.keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(withTitle: "Import Machines from SSH Config…",
+                     action: #selector(AppDelegate.importFromSSHConfig(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Show Config File in Finder", action: #selector(AppDelegate.revealConfig(_:)), keyEquivalent: "")
         return menu
     }
 

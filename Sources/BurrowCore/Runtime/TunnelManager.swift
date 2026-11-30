@@ -220,6 +220,11 @@ public final class TunnelManager {
         requestReconcile()
     }
 
+    /// Burrow's own ssh processes, whose listening sockets aren't conflicts.
+    public var masterPIDs: Set<Int32> {
+        Set(masters.values.compactMap(\.pid))
+    }
+
     /// When the machine reconnects on its own next, or nil.
     public func nextAttempt(for machineID: EntityID) -> ContinuousClock.Instant? {
         retries[machineID]?.notBefore

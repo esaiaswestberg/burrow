@@ -18,10 +18,12 @@ enum ProcessRunner {
     /// Runs a command to completion without blocking the caller's thread.
     /// Output is small (mux control commands), so it's read after exit.
     /// With a timeout, the process is killed when it runs out and nil is returned.
-    static func run(_ executable: String, _ arguments: [String], timeout: Duration? = nil) async throws -> ProcessResult? {
+    static func run(_ executable: String, _ arguments: [String], environment: [String: String]? = nil,
+                    timeout: Duration? = nil) async throws -> ProcessResult? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let environment { process.environment = environment }
         process.standardInput = FileHandle.nullDevice
         let out = Pipe()
         let err = Pipe()

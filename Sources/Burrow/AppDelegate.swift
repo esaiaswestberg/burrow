@@ -7,7 +7,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let logs = LogStore()
     private let prompts = PromptWindowController()
     private lazy var tunnelManager = TunnelManager(logs: logs, auth: makeAuth()) { [configStore] in configStore.config }
-    private let windowController = MainWindowController()
+    private lazy var windowModel = MainViewModel(store: configStore, tunnels: tunnelManager)
+    private lazy var windowController = MainWindowController(model: windowModel)
     private var statusItemController: StatusItemController?
     private var networkMonitor: NetworkMonitor?
     /// Active projects, saved so they come back on the next launch.
@@ -91,6 +92,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             finish.fire()
         }
         return .terminateLater
+    }
+
+    // MARK: File menu
+
+    @objc func newProject(_ sender: Any?) {
+        windowController.show()
+        windowModel.newProject()
+    }
+
+    @objc func newMachine(_ sender: Any?) {
+        windowController.show()
+        windowModel.newMachine()
+    }
+
+    @objc func importFromSSHConfig(_ sender: Any?) {
+        windowController.show()
+        windowModel.showingImport = true
+    }
+
+    @objc func revealConfig(_ sender: Any?) {
+        NSWorkspace.shared.activateFileViewerSelecting([configStore.fileURL])
     }
 
     /// Clicking the Dock icon (while visible) or re-launching the app opens the main window.

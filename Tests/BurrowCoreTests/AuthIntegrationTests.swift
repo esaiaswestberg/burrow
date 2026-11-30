@@ -178,6 +178,35 @@ final class AuthIntegrationTests {
         await manager.shutdown()
     }
 
+    // MARK: Test connection
+
+    @Test func connectionTestLogsInWithoutTouchingTunnels() async throws {
+        let presenter = ScriptedPresenter([.init(answer: "yes"), .init(answer: TestSSHServer.passphrase, save: true)])
+        auth.presenter = presenter
+        let outcome = await ConnectionTest.run(server.encryptedMachine(knownHosts: knownHosts), sshPath: "/usr/bin/ssh", auth: auth)
+        #expect(outcome == .success(detail: "Logged in using publickey"), "prompts: \(presenter.requests.map(\.prompt))")
+        // A successful test saves the passphrase like a real connection.
+        #expect(keychain.read("test", .passphrase) == TestSSHServer.passphrase)
+    }
+
+    @Test func connectionTestReportsCancelAndBadHosts() async throws {
+        // `presenter` is weak, so keep a reference for the test's duration.
+        let presenter = ScriptedPresenter([.init(answer: "yes"), .cancel])
+        auth.presenter = presenter
+        let cancelled = await ConnectionTest.run(server.encryptedMachine(knownHosts: knownHosts), sshPath: "/usr/bin/ssh", auth: auth)
+        #expect(cancelled == .failure("Login cancelled"))
+        #expect(presenter.kinds == ["hostKey", "passphrase"], "the cancel came from the user, not a missing presenter")
+
+        var unreachable = server.machine()
+        unreachable.source = .manual(.init(hostname: "127.0.0.1", port: try freePort(), identityFile: server.clientKey.path))
+        let refused = await ConnectionTest.run(unreachable, sshPath: "/usr/bin/ssh", auth: auth)
+        guard case .failure(let reason) = refused else {
+            Issue.record("expected failure")
+            return
+        }
+        #expect(reason.contains("Connection refused"), "\(reason)")
+    }
+
     @Test func forgedTokenGetsNoAnswer() async {
         let response = await auth.handle(.init(token: "not-a-real-token", prompt: "x's password: ", promptType: nil))
         #expect(response.answer == nil)
