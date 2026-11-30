@@ -20,7 +20,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-- The version comes from the tag. The build number Sparkle compares is the commit count, so it always goes up.
+- The version comes from the tag. The build number, which Sparkle compares to decide what's newer, is the commit count × 1000 plus the release workflow's run number. It goes up with every release, even when a final release is tagged on the same commit as its release candidate. (1.0.0-rc.1 and 1.0.0 predate this and share build 13, so an rc.1 install skips 1.0.0 and updates to the next release.)
 - A tag with a suffix, such as `v1.1.0-beta.1`, becomes a pre-release. The cask isn't updated, and the update feed keeps serving the last full release, because it lives at `releases/latest/download/appcast.xml`.
 - If a step fails after the draft was created, delete the draft release before re-running the workflow.
 

@@ -44,7 +44,7 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # The build number is the commit count.
+          fetch-depth: 0 # The build number uses the commit count.
 
       - name: Version
         run: |
@@ -55,9 +55,14 @@ jobs:
           fi
           PRERELEASE=false
           [[ "$VERSION" == *-* ]] && PRERELEASE=true
+          # Sparkle compares build numbers, so every release needs a higher
+          # one, even a final release tagged on the same commit as its release
+          # candidate. Commits × 1000 + this workflow's run number does that.
+          # (1.0.0 and 1.0.0-rc.1 used the bare commit count, 13.)
+          BUILD_NUMBER=$(( $(git rev-list --count HEAD) * 1000 + GITHUB_RUN_NUMBER % 1000 ))
           {
             echo "VERSION=$VERSION"
-            echo "BUILD_NUMBER=$(git rev-list --count HEAD)"
+            echo "BUILD_NUMBER=$BUILD_NUMBER"
             echo "PRERELEASE=$PRERELEASE"
           } >> "$GITHUB_ENV"
 
