@@ -72,6 +72,9 @@ public final class TunnelManager {
     }
 
     public private(set) var activeProjectIDs: Set<EntityID> = []
+    /// Active projects in the order they were turned on; the first one wins
+    /// a clash (ports, HTTPS domains). Changes together with ``activeProjectIDs``.
+    public var activeProjectOrder: [EntityID] { activationOrder }
     public private(set) var tunnelStates: [EntityID: TunnelState] = [:]
     public private(set) var machineStates: [EntityID: MachineState] = [:]
     public let logs: LogStore

@@ -18,7 +18,12 @@ public final class HTTPSProxy: @unchecked Sendable {
     /// The name the fallback certificate is issued for, used when a browser
     /// asks for a name Burrow doesn't serve (so the page shows a name error).
     static let fallbackDomain = "unknown.burrow.invalid"
-    static let addresses = ["127.0.0.1", "::1"]
+    /// Where the listeners bind. macOS lets an ordinary app listen on ports
+    /// below 1024 only on the wildcard address, never on 127.0.0.1 or ::1, so
+    /// Burrow binds the wildcard and ties the socket to the loopback interface
+    /// (`IP_BOUND_IF`/`IPV6_BOUND_IF` = lo0): only traffic from this Mac
+    /// reaches it, on any port, without admin rights.
+    static let listeners: [(host: String, ipv6: Bool)] = [("0.0.0.0", false), ("::", true)]
 
     public enum ProxyError: Error, Equatable, CustomStringConvertible {
         /// Another program listens on the port.
@@ -41,6 +46,8 @@ public final class HTTPSProxy: @unchecked Sendable {
     private let group: EventLoopGroup
     private let lock = NSLock()
     private var channels: [Channel] = []
+    /// Accepted browser connections, so stopping can close them too.
+    private let connections = ConnectionTracker()
     private var ports: (https: Int, http: Int?)?
 
     public init(state: ProxyState, certificates: @escaping CertificateProvider,
@@ -73,13 +80,16 @@ public final class HTTPSProxy: @unchecked Sendable {
             for port in [httpsPort] + (httpPort.map { [$0] } ?? []) {
                 try Self.checkFree(port)
                 let isHTTPS = port == httpsPort
-                for address in Self.addresses {
+                for listener in Self.listeners {
                     do {
-                        let channel = try await (isHTTPS
+                        let bootstrap = isHTTPS
                             ? httpsBootstrap(context: context, port: port)
-                            : redirectBootstrap(httpsPort: httpsPort)).bind(host: address, port: port).get()
+                            : redirectBootstrap(httpsPort: httpsPort)
+                        let channel = try await Self.loopbackOnly(bootstrap, ipv6: listener.ipv6)
+                            .bind(host: listener.host, port: port).get()
                         opened.append(channel)
-                    } catch let error as IOError where error.errnoCode == EADDRNOTAVAIL && address == "::1" {
+                    } catch let error as IOError
+                        where listener.ipv6 && [EADDRNOTAVAIL, EAFNOSUPPORT].contains(error.errnoCode) {
                         continue // IPv6 is turned off; IPv4 is enough.
                     } catch let error as IOError where error.errnoCode == EADDRINUSE {
                         throw ProxyError.portInUse(port: port, owner: Self.owner(of: port))
@@ -99,6 +109,8 @@ public final class HTTPSProxy: @unchecked Sendable {
         }
     }
 
+    /// Stops listening and closes every open connection, so a browser's
+    /// kept-alive connection doesn't go on being served.
     public func stop() async {
         let open = lock.withLock {
             defer {
@@ -108,18 +120,49 @@ public final class HTTPSProxy: @unchecked Sendable {
             return channels
         }
         for channel in open { try? await channel.close() }
+        await connections.closeAll()
     }
 
     // MARK: Listeners
 
+    /// Ties a wildcard listener to lo0, and for IPv6 keeps it IPv6-only so it
+    /// doesn't collide with the IPv4 one.
+    static func loopbackOnly(_ bootstrap: ServerBootstrap, ipv6: Bool) -> ServerBootstrap {
+        let lo0 = SocketOptionValue(if_nametoindex("lo0"))
+        if ipv6 {
+            return bootstrap
+                .serverChannelOption(ChannelOptions.Types.SocketOption(level: IPPROTO_IPV6, name: IPV6_V6ONLY), value: 1)
+                .serverChannelOption(ChannelOptions.Types.SocketOption(level: IPPROTO_IPV6, name: IPV6_BOUND_IF), value: lo0)
+        }
+        return bootstrap
+            .serverChannelOption(ChannelOptions.Types.SocketOption(level: IPPROTO_IP, name: IP_BOUND_IF), value: lo0)
+    }
+
+    /// A second guard behind the interface binding: the peer must be this Mac
+    /// (loopback, or one of its own addresses, which macOS routes over lo0).
+    static func isFromThisMac(_ channel: Channel) -> Bool {
+        guard let remote = channel.remoteAddress?.ipAddress else { return false }
+        if remote == "::1" || remote.hasPrefix("127.") || remote.hasPrefix("::ffff:127.") { return true }
+        return remote == channel.localAddress?.ipAddress
+    }
+
+    /// Closes connections that don't come from this Mac before anything else happens.
+    private static func refuseRemote(_ channel: Channel) -> EventLoopFuture<Void>? {
+        guard !isFromThisMac(channel) else { return nil }
+        return channel.close()
+    }
+
     private func httpsBootstrap(context: NIOSSLContext, port: Int) -> ServerBootstrap {
         let state = self.state
+        let connections = self.connections
         return ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 256)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .childChannelOption(ChannelOptions.socketOption(.tcp_nodelay), value: 1)
             .childChannelInitializer { channel in
-                channel.eventLoop.makeCompletedFuture {
+                if let refused = Self.refuseRemote(channel) { return refused }
+                connections.add(channel)
+                return channel.eventLoop.makeCompletedFuture {
                     try channel.pipeline.syncOperations.addHandler(NIOSSLServerHandler(context: context))
                 }.flatMap {
                     channel.configureHTTP2SecureUpgrade(
@@ -152,10 +195,13 @@ public final class HTTPSProxy: @unchecked Sendable {
     }
 
     private func redirectBootstrap(httpsPort: Int) -> ServerBootstrap {
-        ServerBootstrap(group: group)
+        let connections = self.connections
+        return ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .childChannelInitializer { channel in
-                channel.pipeline.configureHTTPServerPipeline().flatMap {
+                if let refused = Self.refuseRemote(channel) { return refused }
+                connections.add(channel)
+                return channel.pipeline.configureHTTPServerPipeline().flatMap {
                     channel.eventLoop.makeCompletedFuture {
                         try channel.pipeline.syncOperations.addHandler(RedirectHandler(httpsPort: httpsPort))
                     }
@@ -203,8 +249,7 @@ public final class HTTPSProxy: @unchecked Sendable {
     /// port. (SO_REUSEADDR would otherwise let 127.0.0.1 coexist with
     /// another program's wildcard listener and quietly take its traffic.)
     static func checkFree(_ port: Int) throws(ProxyError) {
-        let me = getpid()
-        let others = PortScanner.listeners().filter { $0.port == port && $0.pid != me }
+        let others = PortScanner.otherPrograms(PortScanner.listeners()).filter { $0.port == port }
         let relevant = others.filter { ["127.0.0.1", "::1", "0.0.0.0", "::", "*"].contains($0.address) }
         if let other = relevant.first {
             throw .portInUse(port: port, owner: other.description)
@@ -212,7 +257,7 @@ public final class HTTPSProxy: @unchecked Sendable {
     }
 
     static func owner(of port: Int) -> String? {
-        PortScanner.listeners().first { $0.port == port && $0.pid != getpid() }?.description
+        PortScanner.otherPrograms(PortScanner.listeners()).first { $0.port == port }?.description
     }
 }
 
@@ -266,3 +311,24 @@ final class RedirectHandler: ChannelInboundHandler {
     }
 }
 
+
+/// The open connections of a server, forgotten as they close.
+final class ConnectionTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var open: [ObjectIdentifier: Channel] = [:]
+
+    var count: Int { lock.withLock { open.count } }
+
+    func add(_ channel: Channel) {
+        let id = ObjectIdentifier(channel)
+        lock.withLock { open[id] = channel }
+        channel.closeFuture.whenComplete { [weak self] _ in
+            _ = self?.lock.withLock { self?.open.removeValue(forKey: id) }
+        }
+    }
+
+    func closeAll() async {
+        let channels = lock.withLock { Array(open.values) }
+        for channel in channels { try? await channel.close() }
+    }
+}

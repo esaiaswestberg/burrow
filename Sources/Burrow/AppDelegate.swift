@@ -12,8 +12,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItemController: StatusItemController?
     private var networkMonitor: NetworkMonitor?
     private lazy var notifier = Notifier(store: configStore, tunnels: tunnelManager)
+    private lazy var localHTTPS = LocalHTTPS(ca: LocalCA(keys: KeychainRootKeyStore()), logs: logs)
+    private lazy var localHTTPSController = LocalHTTPSWindowController(service: localHTTPS)
     private lazy var preferencesController = PreferencesWindowController(
-        model: PreferencesModel(store: configStore, logs: logs))
+        model: PreferencesModel(store: configStore, logs: logs),
+        onLocalHTTPS: { [weak self] in self?.localHTTPSController.show() })
     /// Active projects, saved so they come back on the next launch.
     private static let activeProjectsKey = "activeProjects"
 
@@ -40,6 +43,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         tunnelManager.onEvent = { [notifier] event in notifier.handle(event) }
+
+        // Local HTTPS follows the config, the active projects and tunnel states.
+        _ = localHTTPSController
+        trackChanges { [configStore, tunnelManager, localHTTPS] in
+            localHTTPS.update(config: configStore.config, activeProjects: tunnelManager.activeProjectOrder,
+                              tunnelStates: tunnelManager.tunnelStates)
+            _ = tunnelManager.activeProjectIDs // activeProjectOrder isn't observed itself.
+        }
         HotkeyRecorder.shared.logs = logs
 
         // Bring back what was active when Burrow last quit.
@@ -153,6 +164,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: Menus
+
+    @objc func showLocalHTTPS(_ sender: Any?) {
+        localHTTPSController.show()
+    }
 
     @objc func showSettings(_ sender: Any?) {
         preferencesController.show()

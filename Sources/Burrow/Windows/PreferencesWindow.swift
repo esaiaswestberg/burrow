@@ -48,6 +48,7 @@ final class PreferencesModel {
 
 struct PreferencesView: View {
     @Bindable var model: PreferencesModel
+    var onLocalHTTPS: () -> Void = {}
 
     var body: some View {
         let prefs = model.preferences
@@ -92,6 +93,33 @@ struct PreferencesView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section("Local HTTPS") {
+                Toggle("Serve domains over HTTPS on this Mac", isOn: Binding(
+                    get: { prefs.localHTTPS.enabled }, set: { on in model.update { $0.localHTTPS.enabled = on } }))
+                LabeledContent("HTTPS port") {
+                    TextField("443", value: Binding(get: { prefs.localHTTPS.httpsPort },
+                                                    set: { port in model.update { $0.localHTTPS.httpsPort = port } }),
+                              format: .number.grouping(.never))
+                        .labelsHidden().multilineTextAlignment(.leading).textFieldStyle(.roundedBorder).frame(width: 80)
+                }
+                HStack {
+                    Toggle("Redirect plain HTTP on port", isOn: Binding(
+                        get: { prefs.localHTTPS.httpRedirect }, set: { on in model.update { $0.localHTTPS.httpRedirect = on } }))
+                    TextField("80", value: Binding(get: { prefs.localHTTPS.httpPort },
+                                                   set: { port in model.update { $0.localHTTPS.httpPort = port } }),
+                              format: .number.grouping(.never))
+                        .labelsHidden().multilineTextAlignment(.leading).textFieldStyle(.roundedBorder).frame(width: 80)
+                        .disabled(!prefs.localHTTPS.httpRedirect)
+                }
+                .disabled(!prefs.localHTTPS.enabled)
+                HStack {
+                    Text("Give a local tunnel a domain in its project to serve it at https://<domain>.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Certificates and DNS…") { onLocalHTTPS() }
+                }
+            }
+
             Section("Advanced") {
                 LabeledContent("ssh program") {
                     TextField("ssh", text: Binding(get: { prefs.sshPath }, set: { path in model.update { $0.sshPath = path } }))
@@ -134,9 +162,11 @@ struct PreferencesView: View {
 final class PreferencesWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let model: PreferencesModel
+    private let onLocalHTTPS: () -> Void
 
-    init(model: PreferencesModel) {
+    init(model: PreferencesModel, onLocalHTTPS: @escaping () -> Void) {
         self.model = model
+        self.onLocalHTTPS = onLocalHTTPS
     }
 
     func show() {
@@ -153,7 +183,7 @@ final class PreferencesWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makeWindow() -> NSWindow {
-        let hosting = NSHostingController(rootView: PreferencesView(model: model))
+        let hosting = NSHostingController(rootView: PreferencesView(model: model, onLocalHTTPS: onLocalHTTPS))
         hosting.sizingOptions = [.preferredContentSize]
         let window = NSWindow(contentViewController: hosting)
         window.title = "Burrow Settings"

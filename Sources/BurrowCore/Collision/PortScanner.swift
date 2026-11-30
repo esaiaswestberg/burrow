@@ -57,6 +57,25 @@ public enum PortScanner {
         return result
     }
 
+    /// Listeners held by other programs. Leaves out this process and a child
+    /// of it that hasn't become its own program yet: a process this one just
+    /// started (ssh, a hook) briefly carries this one's name and a copy of
+    /// its sockets, which would read as "port used by Burrow".
+    public static func otherPrograms(_ listeners: [PortListener]) -> [PortListener] {
+        let me = getpid()
+        let myName = processName(me)
+        return listeners.filter { listener in
+            listener.pid != me && !(listener.processName == myName && parentPID(of: listener.pid) == me)
+        }
+    }
+
+    static func parentPID(of pid: Int32) -> Int32? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return Int32(info.pbi_ppid)
+    }
+
     /// Listeners that would clash with a local endpoint.
     public static func owners(of endpoint: Endpoint, in listeners: [PortListener], excluding pids: Set<Int32> = []) -> [PortListener] {
         guard endpoint.side == .local else { return [] }
