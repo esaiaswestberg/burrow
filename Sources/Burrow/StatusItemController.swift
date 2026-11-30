@@ -38,7 +38,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// Outline when idle, filled while any project is active. A red dot means
     /// something failed (a machine, a tunnel, the config file); an orange dot
-    /// means tunnels were skipped because their port was taken.
+    /// means tunnels were skipped because their port was taken, or a machine
+    /// is reconnecting.
     private func updateIcon() {
         let active = !tunnelManager.activeProjectIDs.isEmpty
         let states = tunnelManager.tunnelStates.values
@@ -47,14 +48,20 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             || tunnelManager.machineStates.values.contains(where: { if case .failed = $0 { true } else { false } })
             || states.contains(where: { if case .failed = $0 { true } else { false } }) {
             badge = .error
-        } else if states.contains(where: { if case .conflict = $0 { true } else { false } }) {
+        } else if states.contains(where: { if case .conflict = $0 { true } else { false } })
+                    || tunnelManager.machineStates.values.contains(where: {
+                        switch $0 {
+                        case .reconnecting, .waitingForNetwork: true
+                        default: false
+                        }
+                    }) {
             badge = .warning
         } else {
             badge = nil
         }
 
         let description = ["Burrow", active ? "tunnels active" : nil,
-                           badge == .error ? "problem" : badge == .warning ? "port conflict" : nil]
+                           badge == .error ? "problem" : badge == .warning ? "needs attention" : nil]
             .compactMap { $0 }.joined(separator: ", ")
         statusItem.button?.image = Self.icon(active: active, badge: badge, description: description)
     }
@@ -217,6 +224,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         case .connected:
             item = disabled("\(machine.name): connected")
             item.image = symbol("circle.fill", color: .systemGreen)
+        case .reconnecting(let attempt, let reason):
+            var title = "\(machine.name): reconnecting"
+            if let next = tunnelManager.nextAttempt(for: machine.id), next > .now {
+                let seconds = Int((next - .now).components.seconds) + 1
+                title += " in \(seconds)s"
+            }
+            item = disabled(title + (attempt > 1 ? " (attempt \(attempt))" : "") + "…")
+            item.image = symbol("arrow.triangle.2.circlepath", color: .systemOrange)
+            item.toolTip = reason
+        case .waitingForNetwork:
+            item = disabled("\(machine.name): waiting for network…")
+            item.image = symbol("wifi.slash", color: .systemOrange)
+            item.toolTip = "Reconnects when the Mac is back online"
         case .failed(let reason):
             item = disabled("\(machine.name): \(reason)")
             item.image = symbol("xmark.circle.fill", color: .systemRed)

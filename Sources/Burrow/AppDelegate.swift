@@ -9,6 +9,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var tunnelManager = TunnelManager(logs: logs, auth: makeAuth()) { [configStore] in configStore.config }
     private let windowController = MainWindowController()
     private var statusItemController: StatusItemController?
+    private var networkMonitor: NetworkMonitor?
+    /// Active projects, saved so they come back on the next launch.
+    private static let activeProjectsKey = "activeProjects"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make()
@@ -23,6 +26,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 lastRevision = revision
                 tunnelManager.configDidChange()
             }
+        }
+
+        // Bring back what was active when Burrow last quit.
+        let saved = UserDefaults.standard.stringArray(forKey: Self.activeProjectsKey) ?? []
+        tunnelManager.onActiveProjectsChanged = { ids in
+            UserDefaults.standard.set(ids.map(\.rawValue), forKey: Self.activeProjectsKey)
+        }
+        tunnelManager.restore(saved.map(EntityID.init(rawValue:)))
+
+        // Connections often die during sleep or when the network changes;
+        // check them right away instead of waiting for ssh's keepalives.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [tunnelManager] _ in
+            MainActor.assumeIsolated { tunnelManager.systemDidWake() }
+        }
+        networkMonitor = NetworkMonitor { [tunnelManager] available in
+            tunnelManager.networkDidChange(available: available)
         }
 
         statusItemController = StatusItemController(

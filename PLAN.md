@@ -196,13 +196,19 @@ The scan of listening sockets uses libproc (`proc_listallpids`, `PROC_PIDLISTFDS
 
 ## 6. Lifecycle and health
 
-- **Health = process + port probe.** The master process must be alive and `-O check` must succeed. For `-L` / `-D`, a TCP connect to the local port must also succeed, every 10 s and right after activation. For `-R`, health comes from a successful `-O forward` plus the master's health.
-- **Auto-reconnect:** when the master exits or fails a probe, retry with exponential backoff and jitter (1 s → 60 s cap). After reconnecting, re-add every forward that should be active.
-- **Sleep / wake and network changes:** `NSWorkspace.didWakeNotification` and `NWPathMonitor`. On wake or a path change, run `-O check` immediately and rebuild if it fails. While offline, hold in `.reconnecting(waitingForNetwork)`.
-- **Restore on launch:** active project IDs persist (in `state.yaml` or UserDefaults) and are re-activated on start.
-- **Launch at login:** `SMAppService.mainApp`.
-- **Quit:** cancel forwards, stop masters (`-O exit`), and remove control sockets. Stale `/tmp/burrow-$UID` sockets are cleaned up on launch.
-- **Hooks:** run `onUp` once all of a project's enabled tunnels are up, and `onDown` after teardown. Commands run via `/bin/zsh -lc` with env `BURROW_PROJECT`, `BURROW_EVENT`, `BURROW_PORTS`. Output goes to the log, with a timeout of 30 s.
+- **Machine states:** idle, connecting, connected, *reconnecting (attempt n)*, *waiting for network*, failed. Tunnels on a reconnecting machine show as starting, and the menu bar icon gets an orange dot.
+- **Reconnect with backoff** (`ReconnectPolicy`): a dropped connection is retried at once. After that, and for a failed first connect, waits are 1, 2, 4, 8… seconds with ±20% jitter, up to `preferences.reconnect.maxBackoffSeconds`. Connecting again resets the count. In the app, a fully stopped server was retried at 0, 1, 2 and 4 s and recovered the moment it came back.
+- **Not retried on their own:** login cancelled, host key not trusted, authentication or host-key failures, a missing ssh binary, or `reconnect.enabled: false`. Retrying these would loop a login prompt or repeat a refusal. Turning the project on again, or editing that machine, is the user's go-ahead. A test checks that a cancelled login isn't asked again however many health passes run.
+- **Forwards ssh refused** (not a busy port, e.g. "administratively prohibited") are retried only on user action or after the machine reconnects, so they don't fill the log every 30 s.
+- **Sleep/wake and network changes:** `NSWorkspace.didWakeNotification` and `NetworkMonitor` (NWPathMonitor, debounced 1 s, reacting only to real changes in reachability or interfaces). After either, each connection gets a real round trip: `ssh -S <socket> -T host true` with a 5 s timeout. `-O check` isn't enough, because after sleep the master can be alive with a dead TCP connection. Any reply counts as alive, even a refusal from a forwarding-only account. Unresponsive connections are restarted, and machines in backoff retry at once. While offline, no attempts are made (state "waiting for network").
+- **Health checks** every 30 s while anything is active:
+  - Each local forward's listening socket must still belong to its ssh master (checked with libproc). A vanished one is re-added. Burrow never connects *through* a tunnel to test it, because that would open a real connection to the target (a database, say) every time.
+  - Tunnels skipped for a port conflict are retried in the same pass, so they start once the port frees.
+  - ServerAlive (15 s × 3) still catches half-dead connections in between.
+- **Restore on launch:** the active projects (in activation order) are saved in UserDefaults whenever the user changes them. Quitting deliberately doesn't count as a change, and launch re-activates them. Ids no longer in the config are skipped.
+- **Launch at login:** `SMAppService.mainApp` (milestone 9).
+- **Quit:** cancel forwards, stop masters (`-O exit`), and remove control sockets. Masters left by a crash are exited on launch (only 16-hex-digit socket names; the askpass socket is skipped).
+- **Hooks:** run `onUp` once all of a project's enabled tunnels are up, and `onDown` after teardown, via `/bin/zsh -lc` with env `BURROW_PROJECT`, `BURROW_EVENT`, `BURROW_PORTS`. Output goes to the log, with a timeout of 30 s (milestone 9).
 
 ## 7. UI
 

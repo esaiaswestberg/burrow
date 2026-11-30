@@ -40,7 +40,8 @@ final class TunnelManagerIntegrationTests {
     }
 
     func activate(_ projects: [Project], machines: [Machine]? = nil) async {
-        box.config = BurrowConfig(machines: machines ?? [server.machine()], projects: projects)
+        box.config = BurrowConfig(preferences: box.config.preferences,
+                                  machines: machines ?? [server.machine()], projects: projects)
         for project in projects { manager.setActive(project.id, true) }
         await manager.waitUntilIdle()
     }
@@ -147,9 +148,14 @@ final class TunnelManagerIntegrationTests {
         #expect(throws: (any Error).self) { try readBanner(port: port) }
     }
 
-    @Test func lostConnectionMarksTunnelsFailed() async throws {
+    @Test func lostConnectionMarksTunnelsFailedWhenReconnectIsOff() async throws {
         let port = try freePort()
+        var machine = server.machine()
+        machine.keepalive = nil
+        box.config.preferences.reconnect.enabled = false
+        let prefs = box.config.preferences
         await activate([project([local("pg", port: port)])])
+        box.config.preferences = prefs
         #expect(manager.tunnelStates["pg"] == .up)
 
         server.killSessions()
@@ -175,16 +181,15 @@ final class TunnelManagerIntegrationTests {
                                        identityFile: server.clientKey.path))
         await activate([project([local("pg", port: try freePort())])], machines: [machine])
 
-        guard case .failed(let reason) = manager.machineStates["test"] else {
-            Issue.record("expected machine failure")
+        // A refused connection is network trouble, so it's retried with backoff.
+        guard case .reconnecting(let attempt, let reason) = manager.machineStates["test"] else {
+            Issue.record("expected reconnecting, got \(String(describing: manager.machineStates["test"]))")
             return
         }
+        #expect(attempt == 1)
         #expect(reason.contains("Connection refused"), "\(reason)")
-        guard case .failed(let tunnelReason) = manager.tunnelStates["pg"] else {
-            Issue.record("expected tunnel failure")
-            return
-        }
-        #expect(tunnelReason.hasPrefix("Couldn't connect"))
+        #expect(manager.tunnelStates["pg"] == .starting)
+        #expect(manager.nextAttempt(for: "test") != nil)
     }
 
     @Test func unknownMachineFailsTheTunnel() async throws {
@@ -250,17 +255,18 @@ final class TunnelManagerIntegrationTests {
         #expect(try readBanner(port: portA).hasPrefix("SSH-2.0-"))
         #expect(try readBanner(port: portB).hasPrefix("SSH-2.0-"))
 
-        // Losing one machine leaves the other's tunnels alone.
-        second.killSessions()
+        // Losing one machine leaves the other's tunnels alone while it retries.
+        second.stop()
         for _ in 0..<100 where manager.machineStates["second"] == .connected {
             try await Task.sleep(for: .milliseconds(50))
         }
-        guard case .failed = manager.tunnelStates["b"] else {
-            Issue.record("tunnel on the lost machine should fail")
+        guard case .reconnecting = manager.machineStates["second"] else {
+            Issue.record("lost machine should be reconnecting, is \(String(describing: manager.machineStates["second"]))")
             return
         }
+        #expect(manager.tunnelStates["b"] == .starting)
         #expect(manager.tunnelStates["a"] == .up)
-        #expect(manager.status(of: box.config.projects[0]) == .degraded(failed: 1, conflicts: 0, of: 2))
+        #expect(manager.status(of: box.config.projects[0]) == .starting)
         #expect(try readBanner(port: portA).hasPrefix("SSH-2.0-"))
     }
 
@@ -286,8 +292,8 @@ final class TunnelManagerIntegrationTests {
         #expect(manager.machineStates["slow"] == .connecting)
 
         await manager.waitUntilIdle()
-        guard case .failed = manager.machineStates["slow"] else {
-            Issue.record("slow machine should time out, is \(String(describing: manager.machineStates["slow"]))")
+        guard case .reconnecting = manager.machineStates["slow"] else {
+            Issue.record("slow machine should time out and retry, is \(String(describing: manager.machineStates["slow"]))")
             return
         }
         withExtendedLifetime(silent) {}

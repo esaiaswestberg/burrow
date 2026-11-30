@@ -5,6 +5,12 @@ import Observation
 public enum MachineState: Hashable, Sendable {
     case connecting
     case connected
+    /// Lost or couldn't connect; Burrow will try again on its own.
+    case reconnecting(attempt: Int, reason: String)
+    /// Offline; reconnects once the network is back.
+    case waitingForNetwork
+    /// Won't be retried automatically (e.g. login cancelled, wrong password,
+    /// or reconnecting is turned off). Toggling a project retries.
     case failed(String)
 }
 
@@ -44,6 +50,23 @@ public enum ProjectStatus: Hashable, Sendable {
 /// reality matches. Passes are serialized; changes during a pass queue another.
 @MainActor @Observable
 public final class TunnelManager {
+    /// How often Burrow checks on things. Tests shorten these.
+    public struct Timing: Sendable {
+        /// Periodic check that forwards are still listening, and retry of
+        /// tunnels skipped for port conflicts.
+        public var healthInterval: Duration = .seconds(30)
+        /// How long a connection gets to answer after wake or a network change.
+        public var probeTimeout: Duration = .seconds(5)
+        /// Randomize reconnect delays slightly.
+        public var jitter = true
+
+        public init(healthInterval: Duration = .seconds(30), probeTimeout: Duration = .seconds(5), jitter: Bool = true) {
+            self.healthInterval = healthInterval
+            self.probeTimeout = probeTimeout
+            self.jitter = jitter
+        }
+    }
+
     public private(set) var activeProjectIDs: Set<EntityID> = []
     public private(set) var tunnelStates: [EntityID: TunnelState] = [:]
     public private(set) var machineStates: [EntityID: MachineState] = [:]
@@ -62,6 +85,36 @@ public final class TunnelManager {
     /// Active projects, earliest first. When two tunnels want the same port,
     /// the one that's already up, or else the earlier project's, keeps it.
     @ObservationIgnored private var activationOrder: [EntityID] = []
+    @ObservationIgnored private let timing: Timing
+    /// Machines waiting to reconnect, or blocked after a permanent failure.
+    @ObservationIgnored private var retries: [EntityID: Retry] = [:]
+    @ObservationIgnored private var retryTimer: Task<Void, Never>?
+    @ObservationIgnored private var healthTask: Task<Void, Never>?
+    /// Forwards ssh refused for a reason other than a busy port; retried only
+    /// when the user acts (toggle, config edit) or the machine reconnects.
+    @ObservationIgnored private var forwardFailures: [ForwardKey: String] = [:]
+    @ObservationIgnored private var networkAvailable = true
+    @ObservationIgnored private var pendingLivenessCheck = false
+    @ObservationIgnored private var pendingHealthCheck = false
+
+    /// Called with the active projects (earliest first) whenever the user
+    /// changes them, so the app can restore them on the next launch.
+    @ObservationIgnored public var onActiveProjectsChanged: (([EntityID]) -> Void)?
+
+    private struct Retry {
+        /// The machine as configured when it failed; editing it clears the retry.
+        var machine: Machine
+        /// Failed attempts so far, as shown to the user.
+        var attempts = 0
+        var reason = ""
+        /// What tunnels show while blocked ("Connection lost: …" or "Couldn't connect: …").
+        var tunnelMessage = ""
+        /// A dropped connection is retried at once; a failed connect waits a
+        /// second first, since retrying a refusal immediately rarely helps.
+        var startedWithLoss = false
+        /// nil: permanent, wait for the user. Otherwise the earliest next try.
+        var notBefore: ContinuousClock.Instant?
+    }
 
     /// One forward on one machine's connection.
     private struct ForwardKey: Hashable {
@@ -73,15 +126,26 @@ public final class TunnelManager {
         logs: LogStore = LogStore(),
         directory: ControlDirectory = .default,
         auth: AuthCoordinator? = nil,
+        timing: Timing = Timing(),
         config: @escaping @MainActor () -> BurrowConfig
     ) {
         self.logs = logs
         self.directory = directory
         self.auth = auth
+        self.timing = timing
         self.configProvider = config
         let sshPath = config().preferences.sshPath
         cleanupTask = Task { await Self.cleanUpStaleMasters(in: directory, sshPath: sshPath) }
+        // Holds self weakly, so it ends once the manager is gone.
+        healthTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: timing.healthInterval)
+                guard let self else { return }
+                self.healthTick()
+            }
+        }
     }
+
 
     // MARK: Intent
 
@@ -92,11 +156,58 @@ public final class TunnelManager {
     public func setActive(_ projectID: EntityID, _ active: Bool) {
         if active {
             if activeProjectIDs.insert(projectID).inserted { activationOrder.append(projectID) }
+            // Turning a project on is the user asking to try now.
+            let machines = Set(configProvider().project(projectID)?.tunnels.map(\.machineID) ?? [])
+            for machineID in machines { retries[machineID] = nil }
+            forwardFailures = forwardFailures.filter { !machines.contains($0.key.machineID) }
         } else {
             activeProjectIDs.remove(projectID)
             activationOrder.removeAll { $0 == projectID }
         }
+        onActiveProjectsChanged?(activationOrder)
         requestReconcile()
+    }
+
+    /// Re-activates projects from the last run, in their original order.
+    /// Ids no longer in the config are ignored.
+    public func restore(_ projectIDs: [EntityID]) {
+        let config = configProvider()
+        for id in projectIDs where config.project(id) != nil && activeProjectIDs.insert(id).inserted {
+            activationOrder.append(id)
+        }
+        if !activeProjectIDs.isEmpty {
+            logs.add(.info, "Restoring \(activeProjectIDs.count) active project(s) from the last run")
+            requestReconcile()
+        }
+    }
+
+    /// Call after the Mac wakes: connections that look alive may be dead,
+    /// so check each one and reconnect right away instead of waiting out
+    /// backoff or ServerAlive timeouts.
+    public func systemDidWake() {
+        guard !machineStates.isEmpty else { return }
+        logs.add(.info, "Woke from sleep; checking connections")
+        pendingLivenessCheck = true
+        retryWaitingMachinesNow()
+        requestReconcile()
+    }
+
+    /// Call when connectivity changes (from ``NetworkMonitor``).
+    public func networkDidChange(available: Bool) {
+        let wasAvailable = networkAvailable
+        networkAvailable = available
+        if available {
+            guard !machineStates.isEmpty else { return }
+            logs.add(.info, wasAvailable ? "Network changed; checking connections" : "Network is back; reconnecting")
+            pendingLivenessCheck = true
+            retryWaitingMachinesNow()
+            requestReconcile()
+        } else {
+            logs.add(.warning, "Network is offline")
+            for (machineID, state) in machineStates {
+                if case .reconnecting = state { machineStates[machineID] = .waitingForNetwork }
+            }
+        }
     }
 
     public func toggle(_ projectID: EntityID) {
@@ -105,13 +216,24 @@ public final class TunnelManager {
 
     /// Call when the config changed, so edits to active projects take effect.
     public func configDidChange() {
+        forwardFailures.removeAll()
         requestReconcile()
     }
 
+    /// When the machine reconnects on its own next, or nil.
+    public func nextAttempt(for machineID: EntityID) -> ContinuousClock.Instant? {
+        retries[machineID]?.notBefore
+    }
+
     /// Deactivates everything and closes every connection.
+    ///
+    /// Doesn't report the change to ``onActiveProjectsChanged``: quitting
+    /// shouldn't forget what to restore next time.
     public func shutdown() async {
         activeProjectIDs.removeAll()
         activationOrder.removeAll()
+        retries.removeAll()
+        retryTimer?.cancel()
         requestReconcile()
         await waitUntilIdle()
     }
@@ -159,8 +281,19 @@ public final class TunnelManager {
     private func reconcile() async {
         let config = configProvider()
         // Projects deleted from the config can't stay active.
+        let before = activationOrder
         activeProjectIDs = activeProjectIDs.filter { config.project($0) != nil }
         activationOrder = activationOrder.filter(activeProjectIDs.contains)
+        if activationOrder != before { onActiveProjectsChanged?(activationOrder) }
+
+        if pendingLivenessCheck {
+            pendingLivenessCheck = false
+            await dropUnresponsiveMasters()
+        }
+        if pendingHealthCheck {
+            pendingHealthCheck = false
+            await dropVanishedForwards()
+        }
 
         // What should be running: each enabled tunnel of each active project,
         // grouped by the forward it needs. Identical tunnels in two projects
@@ -201,7 +334,7 @@ public final class TunnelManager {
             tunnelStates[tunnelID] = nil
         }
 
-        // Close connections nothing needs any more.
+        // Close connections nothing needs any more, and forget their retries.
         let neededMachines = Set(desired.keys.map(\.machineID))
         for machineID in masters.keys where !neededMachines.contains(machineID) {
             await stopMaster(machineID, reason: nil)
@@ -209,10 +342,18 @@ public final class TunnelManager {
         for machineID in machineStates.keys where !neededMachines.contains(machineID) {
             machineStates[machineID] = nil
         }
+        retries = retries.filter { neededMachines.contains($0.key) && config.machine($0.key) == $0.value.machine }
+        forwardFailures = forwardFailures.filter { desired[$0.key] != nil }
+
+        // Forwards ssh refused stay failed until the user acts.
+        for (key, reason) in forwardFailures {
+            for tunnel in desired[key, default: []] { tunnelStates[tunnel.id] = .failed(reason) }
+        }
 
         // Connect and add missing forwards. Machines are brought up in
         // parallel so a slow or unreachable host doesn't hold up the others.
-        let missing = await withoutCollisions(desired.filter { forwards[$0.key] == nil }, config: config)
+        let missing = await withoutCollisions(
+            desired.filter { forwards[$0.key] == nil && forwardFailures[$0.key] == nil }, config: config)
         let byMachine = Dictionary(grouping: missing, by: \.key.machineID)
         let sshPath = config.preferences.sshPath
         let connections = byMachine.compactMap { machineID, entries -> Task<Void, Never>? in
@@ -229,11 +370,29 @@ public final class TunnelManager {
     private func bringUp(_ machine: Machine, pending: [(key: ForwardKey, value: [Tunnel])], sshPath: String) async {
         let machineID = machine.id
         let master: ControlMaster
+        let tunnelIDs = pending.flatMap { $0.value.map(\.id) }
         if let existing = masters[machineID], existing.isRunning {
             master = existing
         } else {
-            for (_, tunnels) in pending { for tunnel in tunnels { tunnelStates[tunnel.id] = .starting } }
-            machineStates[machineID] = .connecting
+            if let retry = retries[machineID] {
+                guard let notBefore = retry.notBefore else {
+                    // Permanent failure: wait for the user.
+                    for id in tunnelIDs { tunnelStates[id] = .failed(retry.tunnelMessage) }
+                    return
+                }
+                if notBefore > .now {
+                    for id in tunnelIDs { tunnelStates[id] = .starting }
+                    return
+                }
+            }
+            for id in tunnelIDs { tunnelStates[id] = .starting }
+            guard networkAvailable else {
+                machineStates[machineID] = .waitingForNetwork
+                return
+            }
+            if case .reconnecting = machineStates[machineID] {} else {
+                machineStates[machineID] = .connecting
+            }
             let fresh = ControlMaster(machine: machine, sshPath: sshPath, directory: directory, logs: logs, auth: auth)
             fresh.onUnexpectedExit = { [weak self, weak fresh] reason in
                 guard let self, let fresh else { return }
@@ -244,14 +403,16 @@ public final class TunnelManager {
                 try await fresh.start(directory: directory)
             } catch {
                 masters[machineID] = nil
-                machineStates[machineID] = .failed(error.description)
-                for (_, tunnels) in pending {
-                    for tunnel in tunnels { tunnelStates[tunnel.id] = .failed("Couldn't connect: \(error.description)") }
-                }
+                connectionProblem(machine, reason: error.description, tunnels: tunnelIDs, lost: false)
                 return
             }
             master = fresh
+            if let retry = retries.removeValue(forKey: machineID), retry.attempts > 0 {
+                logs.add(.info, "Reconnected after \(retry.attempts) attempt(s)", machine: machineID)
+            }
             machineStates[machineID] = .connected
+            // A fresh connection may succeed where the old one refused.
+            forwardFailures = forwardFailures.filter { $0.key.machineID != machineID }
         }
 
         for (key, tunnels) in pending {
@@ -265,6 +426,7 @@ public final class TunnelManager {
             } catch {
                 let problem = await forwardProblem(error, kind: key.kind, machine: machine)
                 for tunnel in tunnels { tunnelStates[tunnel.id] = problem }
+                if case .failed(let reason) = problem { forwardFailures[key] = reason }
                 logs.add(problem == .failed(error.description) ? .error : .warning,
                          "\(names) didn't start: \(error.description)", machine: machineID)
             }
@@ -370,12 +532,123 @@ public final class TunnelManager {
         let machineID = master.machine.id
         guard masters[machineID] === master else { return }
         masters[machineID] = nil
-        machineStates[machineID] = .failed(reason)
-        for (key, users) in forwards where key.machineID == machineID {
+        var users: [EntityID] = []
+        for (key, ids) in forwards where key.machineID == machineID {
             forwards[key] = nil
-            for tunnelID in users { tunnelStates[tunnelID] = .failed("Connection lost: \(reason)") }
+            users += ids
         }
-        // Automatic reconnect arrives in milestone 7; toggling the project retries.
+        connectionProblem(master.machine, reason: reason, tunnels: users, lost: true)
+        requestReconcile()
+    }
+
+    // MARK: Reconnecting
+
+    /// Records a failed or lost connection: schedules a reconnect with
+    /// backoff when that can help, otherwise marks the machine failed.
+    private func connectionProblem(_ machine: Machine, reason: String, tunnels: [EntityID], lost: Bool) {
+        let machineID = machine.id
+        let settings = configProvider().preferences.reconnect
+        let message = "\(lost ? "Connection lost" : "Couldn't connect"): \(reason)"
+        let sentence = message.hasSuffix(".") ? String(message.dropLast()) : message
+        guard settings.enabled, ReconnectPolicy.isRetryable(reason) else {
+            retries[machineID] = Retry(machine: machine, reason: reason, tunnelMessage: message, notBefore: nil)
+            machineStates[machineID] = .failed(reason)
+            for id in tunnels { tunnelStates[id] = .failed(message) }
+            if !settings.enabled, ReconnectPolicy.isRetryable(reason) {
+                logs.add(.info, "Not reconnecting: turned off in preferences", machine: machineID)
+            }
+            return
+        }
+
+        var retry = retries[machineID] ?? Retry(machine: machine, startedWithLoss: lost)
+        retry.machine = machine
+        retry.attempts += 1
+        retry.reason = reason
+        retry.tunnelMessage = message
+        let step = retry.attempts + (retry.startedWithLoss ? 0 : 1)
+        let delay = ReconnectPolicy.delay(forAttempt: step, maxSeconds: settings.maxBackoffSeconds,
+                                          jitter: timing.jitter)
+        retry.notBefore = .now + delay
+        retries[machineID] = retry
+        machineStates[machineID] = networkAvailable
+            ? .reconnecting(attempt: retry.attempts, reason: reason)
+            : .waitingForNetwork
+        for id in tunnels { tunnelStates[id] = .starting }
+        let when = delay == .zero ? "now" : "in \(delay.formatted(.units(allowed: [.seconds], width: .narrow)))"
+        logs.add(.warning, "\(sentence). Retrying \(when) (attempt \(retry.attempts))", machine: machineID)
+        scheduleRetry()
+    }
+
+    /// Wakes up for the earliest pending reconnect.
+    private func scheduleRetry() {
+        retryTimer?.cancel()
+        guard let next = retries.values.compactMap(\.notBefore).min() else { return }
+        retryTimer = Task { [weak self] in
+            try? await Task.sleep(until: next, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            self?.requestReconcile()
+        }
+    }
+
+    /// Skips the remaining backoff for machines waiting to reconnect (wake,
+    /// network back). Permanent failures still wait for the user.
+    private func retryWaitingMachinesNow() {
+        for (machineID, retry) in retries where retry.notBefore != nil {
+            retries[machineID]?.notBefore = .now
+            retries[machineID]?.attempts = 0
+            retries[machineID]?.startedWithLoss = true
+        }
+    }
+
+    /// Restarts connections that no longer answer (after sleep or a network change).
+    private func dropUnresponsiveMasters() async {
+        let running = masters.filter { $0.value.isRunning }
+        let checks = running.map { machineID, master in
+            Task { (machineID, master, await master.isResponsive(timeout: timing.probeTimeout)) }
+        }
+        for check in checks {
+            let (machineID, master, alive) = await check.value
+            guard !alive, masters[machineID] === master else { continue }
+            logs.add(.warning, "Connection stopped responding; reconnecting", machine: machineID)
+            masters[machineID] = nil
+            await master.stop()
+            var users: [EntityID] = []
+            for (key, ids) in forwards where key.machineID == machineID {
+                forwards[key] = nil
+                users += ids
+            }
+            connectionProblem(master.machine, reason: "Connection stopped responding", tunnels: users, lost: true)
+        }
+    }
+
+    // MARK: Health
+
+    private func healthTick() {
+        guard !activeProjectIDs.isEmpty else { return }
+        pendingHealthCheck = true
+        // The pass also retries tunnels skipped for port conflicts.
+        requestReconcile()
+    }
+
+    /// Re-adds local forwards whose listening socket disappeared although
+    /// their master is still running. Checked by looking at the master's
+    /// sockets, never by connecting through the tunnel (which would open
+    /// a real connection to the target every time).
+    private func dropVanishedForwards() async {
+        let local = forwards.keys.filter {
+            CollisionEngine.endpoint(of: Tunnel(name: "", machineID: $0.machineID, kind: $0.kind)).side == .local
+        }
+        guard !local.isEmpty else { return }
+        let listeners = await Task.detached { PortScanner.listeners() }.value
+        for key in local {
+            guard let master = masters[key.machineID], let pid = master.pid else { continue }
+            let endpoint = CollisionEngine.endpoint(of: Tunnel(name: "", machineID: key.machineID, kind: key.kind))
+            let owned = listeners.filter { $0.pid == pid }
+            guard PortScanner.owners(of: endpoint, in: owned).isEmpty else { continue }
+            logs.add(.warning, "\(describe(key.kind)) stopped listening; re-adding it", machine: key.machineID)
+            await master.cancel(key.kind)
+            forwards[key] = nil
+        }
     }
 
     private func describe(_ kind: Tunnel.Kind) -> String {

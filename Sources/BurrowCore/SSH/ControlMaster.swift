@@ -70,6 +70,9 @@ final class ControlMaster {
     private let auth: AuthCoordinator?
     private var process: Process?
     private var stopping = false
+    /// Set once `start()` succeeded. Exits before that are reported by
+    /// `start()` throwing, not as an unexpected exit.
+    private var established = false
     private var stderrBuffer = ""
     /// Recent stderr lines, used to explain failures.
     private(set) var recentErrors: [String] = []
@@ -146,6 +149,7 @@ final class ControlMaster {
             }
             if await control(.check).status == 0 {
                 if let session { auth?.finish(token: session.token, succeeded: true) }
+                established = true
                 logs.add(.info, "Connected", machine: machine.id)
                 return
             }
@@ -169,6 +173,18 @@ final class ControlMaster {
                 ?? clientLines.last ?? "ssh exited with status \(result.status)")
             throw .forwardFailed(Self.humanize(reason))
         }
+    }
+
+    /// Whether the connection to the server still works, not just the local
+    /// ssh process. `-O check` only asks the master; after sleep or a network
+    /// change the master can be alive with a dead TCP connection. Running
+    /// `true` through the connection needs a real round trip. Any reply counts
+    /// as alive, even a refusal from a forwarding-only account.
+    func isResponsive(timeout: Duration) async -> Bool {
+        guard isRunning else { return false }
+        let args = ["-S", builder.controlPath, "-T", "-o", "BatchMode=yes", builder.destination, "true"]
+        guard let result = try? await ProcessRunner.run(sshPath, args, timeout: timeout) else { return false }
+        return !result.stderr.contains("Control socket connect")
     }
 
     /// Removes a forward. Failures are logged, not thrown: the forward is
@@ -224,7 +240,7 @@ final class ControlMaster {
     }
 
     private func didExit(status: Int32) {
-        guard !stopping else { return }
+        guard !stopping, established else { return }
         process = nil
         try? FileManager.default.removeItem(atPath: builder.controlPath)
         let reason = failureReason(fallback: "ssh exited with status \(status)")

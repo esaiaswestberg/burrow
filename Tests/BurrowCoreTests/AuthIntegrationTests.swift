@@ -62,7 +62,7 @@ final class AuthIntegrationTests {
     }
 
     /// Activates one project with one tunnel through the passphrase machine.
-    func connect(_ presenter: ScriptedPresenter) async throws -> (TunnelManager, Int) {
+    func connect(_ presenter: ScriptedPresenter, timing: TunnelManager.Timing = .init()) async throws -> (TunnelManager, Int) {
         auth.presenter = presenter
         let port = try freePort()
         config = BurrowConfig(
@@ -72,7 +72,7 @@ final class AuthIntegrationTests {
                        kind: .local(bind: nil, port: port, target: .init(host: "127.0.0.1", port: server.port))),
             ])]
         )
-        let manager = TunnelManager(directory: directory, auth: auth) { [unowned self] in self.config }
+        let manager = TunnelManager(directory: directory, auth: auth, timing: timing) { [unowned self] in self.config }
         manager.setActive("p", true)
         await manager.waitUntilIdle()
         return (manager, port)
@@ -154,6 +154,28 @@ final class AuthIntegrationTests {
         // Nothing was added to known_hosts.
         let known = (try? String(contentsOf: knownHosts, encoding: .utf8)) ?? ""
         #expect(!known.contains("\(server.port)"))
+    }
+
+    @Test func cancelledLoginIsNotRetriedOnItsOwn() async throws {
+        let presenter = ScriptedPresenter([.init(answer: "yes"), .cancel])
+        let (manager, _) = try await connect(presenter, timing: .init(healthInterval: .milliseconds(200), jitter: false))
+        #expect(manager.machineStates["test"] == .failed("Login cancelled"))
+        #expect(manager.nextAttempt(for: "test") == nil)
+
+        // Health passes keep running, but nobody gets asked again.
+        try await Task.sleep(for: .seconds(1.5))
+        #expect(presenter.requests.count == 2)
+        #expect(manager.machineStates["test"] == .failed("Login cancelled"))
+
+        // Turning the project off and on is the user asking to try again.
+        presenter.replies = [.init(answer: TestSSHServer.passphrase)]
+        manager.setActive("p", false)
+        await manager.waitUntilIdle()
+        manager.setActive("p", true)
+        await manager.waitUntilIdle()
+        #expect(manager.tunnelStates["t"] == .up)
+        #expect(presenter.kinds.last == "passphrase")
+        await manager.shutdown()
     }
 
     @Test func forgedTokenGetsNoAnswer() async {

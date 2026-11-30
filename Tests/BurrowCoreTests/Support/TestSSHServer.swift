@@ -15,7 +15,8 @@ final class TestSSHServer {
     /// A second authorized key, protected by ``passphrase``.
     let encryptedKey: URL
     static let passphrase = "sekret"
-    private let process = Process()
+    private var process = Process()
+    private let configURL: URL
 
     init() throws {
         directory = FileManager.default.temporaryDirectory
@@ -45,9 +46,14 @@ final class TestSSHServer {
             KbdInteractiveAuthentication no
             AllowTcpForwarding yes
             """
-        let configURL = directory.appending(path: "sshd_config")
+        configURL = directory.appending(path: "sshd_config")
         try config.write(to: configURL, atomically: true, encoding: .utf8)
+        try start()
+    }
 
+    /// Starts (or restarts, after ``stop()``) sshd on the same port and keys.
+    func start() throws {
+        process = Process()
         process.executableURL = URL(fileURLWithPath: Self.sshdPath)
         process.arguments = ["-D", "-f", configURL.path, "-E", directory.appending(path: "sshd.log").path]
         try process.run()
@@ -76,9 +82,21 @@ final class TestSSHServer {
     /// Ends every open session (sshd forks one child per connection), which
     /// drops the client side like a network failure would.
     func killSessions() {
+        signalSessions("CONT") // Stopped processes only act on TERM once continued.
+        signalSessions("TERM")
+    }
+
+    /// Freezes every open session: the TCP connection stays up but nothing
+    /// answers, like a connection that died while the Mac slept.
+    func pauseSessions() {
+        signalSessions("STOP")
+    }
+
+    private func signalSessions(_ signal: String) {
+        guard process.isRunning else { return }
         let pkill = Process()
         pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        pkill.arguments = ["-TERM", "-P", String(process.processIdentifier)]
+        pkill.arguments = ["-\(signal)", "-P", String(process.processIdentifier)]
         try? pkill.run()
         pkill.waitUntilExit()
     }
