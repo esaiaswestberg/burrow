@@ -134,6 +134,10 @@ ssh -M -N -S <ctlpath> \
 - **ControlPath length:** Unix socket paths max out at 104 bytes. Use a short dir like `/tmp/burrow-$UID/` (mode 0700) with a hashed filename (`%C`-style), not Application Support.
 - The master starts when the first tunnel on that machine activates and stops when the last one deactivates.
 - Each machine's stdout/stderr goes into a ring buffer (feeds the Log view).
+- **Always bind an explicit address.** Given no address, ssh binds `localhost`, meaning both 127.0.0.1 and ::1, and `-O forward` reports success if *either* works. A local service already on 127.0.0.1 would then quietly keep receiving the tunnel's traffic. So `-L`/`-D` default to `127.0.0.1`. With an explicit address, a busy port makes `-O forward` exit 255. The master's stderr gives the reason (`bind [127.0.0.1]:5432: Address already in use`), which Burrow shows as "127.0.0.1:5432 is already in use".
+- Remote forward failures are also reported by `-O forward` (exit 255, `remote port forwarding failed`). `-R` omits the bind address unless one is configured, because the server only honours it with `GatewayPorts clientspecified`.
+- Desired state: the TunnelManager works out which forwards should exist from the active projects and the config, then adds or cancels forwards on each master until reality matches. Toggles and config edits just trigger another pass. A master whose machine settings changed is restarted.
+- Until the askpass helper (milestone 6) exists, masters run with `BatchMode=yes`, so only agent and unencrypted keys work, and an unknown host key fails with a hint.
 
 ### 4.2 Resolving machines
 - Hosts from `~/.ssh/config` are listed by parsing `Host` entries (following `Include`, skipping wildcard patterns).
@@ -163,7 +167,7 @@ A `CollisionEngine` is a pure function over (all projects, active set, live sock
 1. **Within a project:** two enabled tunnels with overlapping endpoints. Shown live in the editor.
 2. **Against active tunnels:** activating project B would overlap an endpoint already up in project A.
 3. **Against other processes (local side only):** before starting, try a test `bind()` on the address and port. If it fails, use `libproc` (`proc_pidfdinfo`) or `lsof -nP -iTCP:<port> -sTCP:LISTEN` to name the owner ("postgres, pid 812").
-4. **Remote side (-R):** a check on the remote host isn't possible up front, so a `-O forward` failure ("remote port forwarding failed") is reported as a collision on that tunnel.
+4. **Remote side (-R):** a check on the remote host isn't possible up front, so a `-O forward` failure (exit 255, "remote port forwarding failed") is reported as a collision on that tunnel. This was checked against OpenSSH 10.3.
 
 **Activation policy:** start every tunnel that doesn't conflict. Each conflicting one is marked `.conflict`, gets a warning badge in the menu, and appears in one notification ("Shop backend: 2 tunnels skipped — 5432 in use by postgres").
 
@@ -275,7 +279,7 @@ Dependencies: Yams, KeyboardShortcuts, Sparkle. Nothing else.
 ## 11. Risks and open questions
 - **`SSH_AUTH_SOCK` in GUI apps.** Some agents (1Password, Secretive) set it only in the shell. Need a strategy: read `IdentityAgent` from `ssh -G`, which ssh handles itself, or let the user set it in Preferences.
 - **ControlMaster and 2FA.** One master means one 2FA prompt per machine connection, which is good. Each reconnect still prompts again, which can get noisy on flaky networks.
-- **Remote collisions** can only be detected reactively.
+- **Remote collisions** can only be detected reactively, when `-O forward` fails.
 - **Bind-test race:** a port can be taken between the probe and ssh's bind. `ExitOnForwardFailure` and `-O forward` errors catch this, and it's reported the same way.
 - **`0.0.0.0` binds** expose ports to the LAN. Show a warning in the editor.
 - **Building with only the Command Line Tools.** They ship no SwiftUI macro plugin, so with the macOS 27 SDK `@State` and `#Preview` don't compile locally. Views take `@Observable` models (Observation macros do ship) and use explicit `Binding(get:set:)`. swift-testing needs `-plugin-path …/host/plugins/testing`, which the Makefile adds. Installing Xcode removes both limits, and CI already uses Xcode.

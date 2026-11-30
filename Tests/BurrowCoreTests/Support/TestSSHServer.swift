@@ -1,0 +1,176 @@
+import Darwin
+import Foundation
+@testable import BurrowCore
+
+/// A throwaway sshd running as the current user on a free loopback port,
+/// with its own host key and an authorized client key. Needs no root and
+/// no Remote Login, so it works on dev machines and CI runners alike.
+final class TestSSHServer {
+    static let sshdPath = "/usr/sbin/sshd"
+    static var isAvailable: Bool { FileManager.default.isExecutableFile(atPath: sshdPath) }
+
+    let directory: URL
+    let port: Int
+    let clientKey: URL
+    private let process = Process()
+
+    init() throws {
+        directory = FileManager.default.temporaryDirectory
+            .appending(path: "burrow-sshd-\(UUID().uuidString.prefix(8))", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        port = try freePort()
+        clientKey = directory.appending(path: "client_key")
+
+        let hostKey = directory.appending(path: "host_key")
+        try Self.keygen(hostKey)
+        try Self.keygen(clientKey)
+        try FileManager.default.copyItem(at: clientKey.appendingPathExtension("pub"),
+                                         to: directory.appending(path: "authorized_keys"))
+        let config = """
+            Port \(port)
+            ListenAddress 127.0.0.1
+            HostKey \(hostKey.path)
+            PidFile none
+            AuthorizedKeysFile \(directory.appending(path: "authorized_keys").path)
+            UsePAM no
+            StrictModes no
+            PasswordAuthentication no
+            KbdInteractiveAuthentication no
+            AllowTcpForwarding yes
+            """
+        let configURL = directory.appending(path: "sshd_config")
+        try config.write(to: configURL, atomically: true, encoding: .utf8)
+
+        process.executableURL = URL(fileURLWithPath: Self.sshdPath)
+        process.arguments = ["-D", "-f", configURL.path, "-E", directory.appending(path: "sshd.log").path]
+        try process.run()
+
+        // Wait until it accepts connections.
+        for _ in 0..<100 {
+            if (try? readBanner(port: port)) != nil { return }
+            usleep(50_000)
+        }
+        throw TestError("sshd didn't start; see \(directory.path)/sshd.log")
+    }
+
+    deinit {
+        stop()
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    func stop() {
+        if process.isRunning {
+            killSessions()
+            process.terminate()
+            process.waitUntilExit()
+        }
+    }
+
+    /// Ends every open session (sshd forks one child per connection), which
+    /// drops the client side like a network failure would.
+    func killSessions() {
+        let pkill = Process()
+        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkill.arguments = ["-TERM", "-P", String(process.processIdentifier)]
+        try? pkill.run()
+        pkill.waitUntilExit()
+    }
+
+    /// A machine that connects to this server with the test key only,
+    /// ignoring the user's agent and known_hosts.
+    func machine(id: EntityID = "test") -> Machine {
+        Machine(
+            id: id, name: "Test sshd",
+            source: .manual(.init(hostname: "127.0.0.1", port: port, identityFile: clientKey.path)),
+            options: [
+                "UserKnownHostsFile": directory.appending(path: "known_hosts").path,
+                "StrictHostKeyChecking": "accept-new",
+                "IdentitiesOnly": "yes",
+                "IdentityAgent": "none",
+            ]
+        )
+    }
+
+    private static func keygen(_ url: URL) throws {
+        let keygen = Process()
+        keygen.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+        keygen.arguments = ["-q", "-t", "ed25519", "-N", "", "-f", url.path]
+        try keygen.run()
+        keygen.waitUntilExit()
+        guard keygen.terminationStatus == 0 else { throw TestError("ssh-keygen failed") }
+    }
+}
+
+struct TestError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+/// A port on 127.0.0.1 that's free right now.
+func freePort() throws -> Int {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(fd) }
+    var addr = loopback(port: 0)
+    guard withUnsafePointer(to: &addr, {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }) == 0 else { throw TestError("bind failed") }
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+    }
+    return Int(UInt16(bigEndian: addr.sin_port))
+}
+
+/// Holds a port on 127.0.0.1 until released, like another app would.
+final class PortHolder {
+    let fd: Int32
+
+    init(port: Int) throws {
+        fd = socket(AF_INET, SOCK_STREAM, 0)
+        var addr = loopback(port: port)
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0, listen(fd, 1) == 0 else {
+            close(fd)
+            throw TestError("couldn't hold port \(port)")
+        }
+    }
+
+    deinit { close(fd) }
+}
+
+/// Connects to 127.0.0.1:port, optionally sends bytes, and returns what the
+/// other side sends back (up to 256 bytes, 3 second timeout).
+func exchange(port: Int, send: [UInt8] = []) throws -> [UInt8] {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(fd) }
+    var timeout = timeval(tv_sec: 3, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    var addr = loopback(port: port)
+    let connected = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    guard connected == 0 else { throw TestError("connect to \(port) failed: errno \(errno)") }
+    if !send.isEmpty {
+        _ = send.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+    }
+    var buffer = [UInt8](repeating: 0, count: 256)
+    let count = read(fd, &buffer, buffer.count)
+    guard count > 0 else { throw TestError("nothing received from \(port)") }
+    return Array(buffer.prefix(count))
+}
+
+/// The SSH version banner from whatever listens on the port.
+func readBanner(port: Int) throws -> String {
+    String(decoding: try exchange(port: port), as: UTF8.self)
+}
+
+private func loopback(port: Int) -> sockaddr_in {
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = in_port_t(UInt16(port).bigEndian)
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    return addr
+}
