@@ -22,6 +22,10 @@ struct MainView: View {
         .sheet(isPresented: $model.showingImport) {
             ImportSheet(model: model)
         }
+        .sheet(isPresented: Binding(get: { model.onboarding != nil },
+                                    set: { if !$0 { model.finishOnboarding() } })) {
+            OnboardingView(model: model)
+        }
         .alert("Save your changes?", isPresented: Binding(
             get: { model.pendingSelection != nil },
             set: { if !$0 { model.resolvePending(save: nil) } }
@@ -67,6 +71,7 @@ struct MainView: View {
                             Button(model.tunnels.isActive(project.id) ? "Turn Off" : "Turn On") {
                                 model.tunnels.toggle(project.id)
                             }
+                            Button("Export…") { model.exportProject(project.id) }
                             Divider()
                             Button("Delete…", role: .destructive) { model.pendingDelete = .project(project.id) }
                         }
@@ -100,6 +105,7 @@ struct MainView: View {
                     Button("New Machine") { model.newMachine() }
                     Divider()
                     Button("Import Machines from SSH Config…") { model.showingImport = true }
+                    Button("Import Project…") { model.importProject() }
                 } label: {
                     Label("Add", systemImage: "plus")
                 }
@@ -141,9 +147,11 @@ struct MainView: View {
         if let draft = model.machineDraft {
             MachineEditor(model: model, draft: draft)
                 .id(draft.machine.id)
+                .navigationTitle(draft.machine.name.isEmpty ? "Machine" : draft.machine.name)
         } else if let draft = model.projectDraft {
             ProjectEditor(model: model, draft: draft)
                 .id(draft.project.id)
+                .navigationTitle(draft.project.name.isEmpty ? "Project" : draft.project.name)
         } else if model.selection == .ports {
             PortOverview(model: model)
         } else if model.selection == .logs {
@@ -151,6 +159,7 @@ struct MainView: View {
         } else {
             ContentUnavailableView("Nothing selected", systemImage: "sidebar.left",
                                    description: Text("Pick a project or machine, or add one with +."))
+                .navigationTitle("Burrow")
         }
     }
 }

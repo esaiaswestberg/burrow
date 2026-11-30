@@ -26,6 +26,8 @@ enum MainMenu {
         menu.addItem(withTitle: "About Burrow",
                      action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Settings…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: ",")
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Hide Burrow", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = menu.addItem(withTitle: "Hide Others",
                                       action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
@@ -44,6 +46,9 @@ enum MainMenu {
         machine.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(withTitle: "Import Machines from SSH Config…",
                      action: #selector(AppDelegate.importFromSSHConfig(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Import Project…", action: #selector(AppDelegate.importProject(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Export Project…", action: #selector(AppDelegate.exportProject(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Show Config File in Finder", action: #selector(AppDelegate.revealConfig(_:)), keyEquivalent: "")
         return menu

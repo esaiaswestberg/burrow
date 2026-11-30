@@ -9,13 +9,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let configStore: ConfigStore
     private let tunnelManager: TunnelManager
     private let onOpen: () -> Void
+    private let onSettings: () -> Void
     private let onQuit: () -> Void
 
     init(configStore: ConfigStore, tunnelManager: TunnelManager,
-         onOpen: @escaping () -> Void, onQuit: @escaping () -> Void) {
+         onOpen: @escaping () -> Void, onSettings: @escaping () -> Void, onQuit: @escaping () -> Void) {
         self.configStore = configStore
         self.tunnelManager = tunnelManager
         self.onOpen = onOpen
+        self.onSettings = onSettings
         self.onQuit = onQuit
         super.init()
 
@@ -154,8 +156,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         let open = action("Open Burrow…", #selector(openBurrow))
-        open.keyEquivalent = ","
+        open.keyEquivalent = "o"
         menu.addItem(open)
+        let settings = action("Settings…", #selector(openSettings))
+        settings.keyEquivalent = ","
+        menu.addItem(settings)
         let quit = action("Quit Burrow", #selector(quitBurrow))
         quit.keyEquivalent = "q"
         menu.addItem(quit)
@@ -164,6 +169,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private func addProject(_ project: Project, config: BurrowConfig, to menu: NSMenu) {
         let item = action(project.name, #selector(toggleProject(_:)))
         item.representedObject = project.id
+        // Show the project's global hotkey on the right (letters and digits only;
+        // NSMenuItem can't display named keys like F5 this way).
+        if let text = project.hotkey, let hotkey = try? Hotkey(parsing: text), hotkey.key.count == 1 {
+            item.keyEquivalent = hotkey.key
+            var mask: NSEvent.ModifierFlags = []
+            if hotkey.modifiers.contains(.control) { mask.insert(.control) }
+            if hotkey.modifiers.contains(.option) { mask.insert(.option) }
+            if hotkey.modifiers.contains(.shift) { mask.insert(.shift) }
+            if hotkey.modifiers.contains(.command) { mask.insert(.command) }
+            item.keyEquivalentModifierMask = mask
+        }
         let enabled = project.tunnels.filter(\.enabled)
         item.isEnabled = !enabled.isEmpty
 
@@ -273,6 +289,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openBurrow() { onOpen() }
+    @objc private func openSettings() { onSettings() }
+
+    /// Pops the menu open, for the "open the menu" hotkey.
+    func openMenu() {
+        statusItem.button?.performClick(nil)
+    }
     @objc private func quitBurrow() { onQuit() }
 
     @objc private func revealConfig() {

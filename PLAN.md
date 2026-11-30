@@ -206,9 +206,9 @@ The scan of listening sockets uses libproc (`proc_listallpids`, `PROC_PIDLISTFDS
   - Tunnels skipped for a port conflict are retried in the same pass, so they start once the port frees.
   - ServerAlive (15 s × 3) still catches half-dead connections in between.
 - **Restore on launch:** the active projects (in activation order) are saved in UserDefaults whenever the user changes them. Quitting deliberately doesn't count as a change, and launch re-activates them. Ids no longer in the config are skipped.
-- **Launch at login:** `SMAppService.mainApp` (milestone 9).
+- **Launch at login:** `SMAppService.mainApp`, kept in sync with `preferences.launchAtLogin` at launch and on every config change. Settings shows the system's status (e.g. "move it to Applications first" for a development copy).
 - **Quit:** cancel forwards, stop masters (`-O exit`), and remove control sockets. Masters left by a crash are exited on launch (only 16-hex-digit socket names; the askpass socket is skipped).
-- **Hooks:** run `onUp` once all of a project's enabled tunnels are up, and `onDown` after teardown, via `/bin/zsh -lc` with env `BURROW_PROJECT`, `BURROW_EVENT`, `BURROW_PORTS`. Output goes to the log, with a timeout of 30 s (milestone 9).
+- **Hooks** (`HookRunner`): `onUp` runs once per activation, when all of a project's enabled tunnels are first up. It doesn't run again after reconnects, since "open the browser" twice would be wrong. `onDown` runs after the user turns the project off, if `onUp` ran, but not on quit, because the app can't wait. Commands run via `/bin/zsh -lc` (so PATH from the shell profile works) with `BURROW_PROJECT`, `BURROW_PROJECT_ID`, `BURROW_EVENT` and `BURROW_PORTS`. They time out after 30 s, and output and failures go to the log.
 
 ## 7. UI
 
@@ -249,16 +249,40 @@ The scan of listening sockets uses libproc (`proc_listallpids`, `PROC_PIDLISTFDS
 - **Dock policy:** `.accessory` normally, switching to `.regular` while the main window or a prompt is open.
 
 ### 7.3 Notifications (UserNotifications)
-- A machine lost or restored its connection (connection drops are debounced so a quick blip doesn't notify)
-- Tunnels skipped on activation due to collisions
-- Auth failures
+`TunnelManager.onEvent` emits `TunnelEvent`s, and `Notifier` shows them if the matching preference is on:
+- **Connection lost:** only if the machine is still down 5 s later, so blips and quick reconnects stay quiet. "Connected again" is only sent after a loss was announced.
+- **Tunnels skipped:** port conflicts, reported once per tunnel and reason, not on every 30 s retry.
+- **Login failed:** authentication refused, or a saved secret that was wrong. A cancelled login isn't reported, because it was the user's own action.
+
+Permission is requested the first time something needs showing. Notifications need a real app bundle, so `swift run` skips them.
 
 ### 7.4 Global hotkeys
-- [KeyboardShortcuts](https://github.com/sindresorhus/KeyboardShortcuts) provides a per-project toggle hotkey and an "open menu" hotkey.
+- `Hotkey` (BurrowCore) parses `ctrl+opt+1`, `⌃⌥1`, `cmd+shift+b`, `F5`, … and writes the canonical form. Anything other than F-keys needs ctrl, opt or cmd, so it can't steal normal typing. The validator warns about invalid and duplicate hotkeys, which are ignored.
+- `HotkeyCenter` registers them with Carbon's `RegisterEventHotKey`, which needs no Accessibility permission: the menu hotkey opens the menu, and a project hotkey toggles it. Combinations another app already owns are reported in Settings and the editor.
+- Recording (Settings and project editor) captures the next key press and pauses all hotkeys meanwhile, so pressing an existing one records it instead of triggering it. Esc cancels.
+- The menu shows each project's hotkey next to it (letter and digit keys).
 
 ### 7.5 Import / export
-- Export a project as a standalone YAML file with machine references embedded by alias or name.
-- On import, references are matched to existing machines, or the user is offered to create the missing ones.
+`ProjectBundle`: a YAML file with `kind: burrow-project`, the project and the machines its tunnels use (no secrets, since those are in Keychain). Import:
+- reuses a machine that matches by id and settings, or by settings alone (same alias, or same host, user and port)
+- adds the rest, renaming ids that clash
+- renames a clashing project or tunnel id
+- drops the project's hotkey (it could clash with yours)
+- reports what it added and reused
+
+It's available from the File menu and the sidebar's context menu.
+
+### 7.6 Settings (⌘,)
+Launch at login (with system status), the menu hotkey, the three notification switches, reconnect on/off and maximum wait, the ssh program (warns if missing), and the config file path with Show in Finder / Open in Editor. Changes save immediately, like macOS settings.
+
+### 7.7 Onboarding
+On first launch with an empty config, the main window opens with a guide:
+1. Welcome.
+2. Pick hosts from ~/.ssh/config, or skip.
+3. Create a first project: name, machine, local port and target, with a sentence explaining the result. Without machines, it explains how to add one.
+4. Where to find things: the hare, the dot colours, reconnects.
+
+It's shown once (`didOnboard` in UserDefaults).
 
 ## 8. Code layout
 

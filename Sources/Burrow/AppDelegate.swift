@@ -11,6 +11,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var windowController = MainWindowController(model: windowModel)
     private var statusItemController: StatusItemController?
     private var networkMonitor: NetworkMonitor?
+    private lazy var notifier = Notifier(store: configStore, tunnels: tunnelManager)
+    private lazy var preferencesController = PreferencesWindowController(
+        model: PreferencesModel(store: configStore, logs: logs))
     /// Active projects, saved so they come back on the next launch.
     private static let activeProjectsKey = "activeProjects"
 
@@ -26,8 +29,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if revision != lastRevision {
                 lastRevision = revision
                 tunnelManager.configDidChange()
+                self.applyPreferences()
             }
         }
+        tunnelManager.onEvent = { [notifier] event in notifier.handle(event) }
+        HotkeyRecorder.shared.logs = logs
 
         // Bring back what was active when Burrow last quit.
         let saved = UserDefaults.standard.stringArray(forKey: Self.activeProjectsKey) ?? []
@@ -51,8 +57,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             configStore: configStore,
             tunnelManager: tunnelManager,
             onOpen: { [weak self] in self?.windowController.show() },
+            onSettings: { [weak self] in self?.preferencesController.show() },
             onQuit: { NSApp.terminate(nil) }
         )
+        applyPreferences()
+
+        // First run with nothing set up: open the window with the guide.
+        windowModel.startOnboardingIfNeeded()
+        if windowModel.onboarding != nil { windowController.show() }
+    }
+
+    /// Login item and hotkeys follow the config; called at launch and on every change.
+    private func applyPreferences() {
+        let config = configStore.config
+        if let problem = LoginItem.apply(config.preferences.launchAtLogin) {
+            logs.add(.warning, problem)
+        }
+
+        var bindings: [HotkeyCenter.Binding] = []
+        var used: Set<Hotkey> = []
+        func add(_ text: String?, _ label: String, _ action: @escaping @MainActor () -> Void) {
+            guard let text, let hotkey = try? Hotkey(parsing: text), used.insert(hotkey).inserted else { return }
+            bindings.append(.init(hotkey: hotkey, label: label, action: action))
+        }
+        add(config.preferences.menuHotkey, "the Burrow menu") { [weak self] in self?.statusItemController?.openMenu() }
+        for project in config.projects {
+            add(project.hotkey, project.name) { [weak self] in self?.tunnelManager.toggle(project.id) }
+        }
+        HotkeyCenter.shared.register(bindings, logs: logs)
     }
 
     /// Answers ssh's login prompts through dialogs. Without the bundled
@@ -94,7 +126,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    // MARK: File menu
+    // MARK: Menus
+
+    @objc func showSettings(_ sender: Any?) {
+        preferencesController.show()
+    }
+
+    @objc func importProject(_ sender: Any?) {
+        windowController.show()
+        windowModel.importProject()
+    }
+
+    @objc func exportProject(_ sender: Any?) {
+        windowController.show()
+        if case .project(let id)? = windowModel.selection {
+            windowModel.exportProject(id)
+        } else {
+            windowModel.alert = "Select a project in the sidebar first."
+        }
+    }
 
     @objc func newProject(_ sender: Any?) {
         windowController.show()

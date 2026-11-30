@@ -12,6 +12,12 @@ struct ProjectEditor: View {
                 Section {
                     TextField("Name", text: $draft.project.name)
                     IssueText(issues: issues.fields["name"] ?? [])
+                    LabeledContent("Hotkey") {
+                        HotkeyField(id: "project-\(draft.project.id)", value: draft.project.hotkey,
+                                    onChange: { draft.project.hotkey = $0 },
+                                    failure: HotkeyCenter.shared.failures[draft.project.name])
+                    }
+                    IssueText(issues: issues.fields["hotkey"] ?? [])
                     if !draft.isNew {
                         Toggle(isOn: Binding(
                             get: { model.tunnels.isActive(draft.project.id) },

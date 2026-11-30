@@ -1,6 +1,7 @@
 import AppKit
 import BurrowCore
 import Observation
+import UniformTypeIdentifiers
 
 /// What the sidebar can show.
 enum SidebarItem: Hashable {
@@ -36,6 +37,16 @@ final class MainViewModel {
     var logMachine: EntityID?? = .none
     var logProblemsOnly = false
     var logSearch = ""
+    /// First-run guide; nil when not showing.
+    var onboarding: OnboardingStep?
+    var onboardingProjectName = ""
+    var onboardingMachine: EntityID?
+    var onboardingPort = 8080
+    var onboardingTarget = ""
+    var onboardingProblem: String?
+
+    enum OnboardingStep { case welcome, machines, project, done }
+
     /// Host aliases from ~/.ssh/config, read when the window opens.
     private(set) var sshAliases: [String] = []
 
@@ -230,6 +241,94 @@ final class MainViewModel {
         default:
             return ""
         }
+    }
+
+    // MARK: Sharing projects
+
+    func exportProject(_ id: EntityID) {
+        guard let project = config.project(id) else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(project.name).burrow.yaml"
+        panel.allowedContentTypes = [UTType(filenameExtension: "yaml") ?? .plainText]
+        panel.message = "Passwords and passphrases aren't included."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try ProjectBundle.export(id, from: config).write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            alert = "Couldn't export: \(error)"
+        }
+    }
+
+    func importProject() {
+        guard !hasUnsavedChanges else {
+            alert = "Save or revert your changes first."
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "yaml") ?? .plainText, .plainText]
+        panel.message = "Choose a project exported from Burrow"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            let (edited, report) = try ProjectBundle.importing(text, into: config)
+            guard write(edited) else { return }
+            if let imported = edited.projects.last { apply(.project(imported.id)) }
+            var summary = "Imported \(report.projectName)."
+            if !report.addedMachines.isEmpty { summary += " Added machines: \(report.addedMachines.joined(separator: ", "))." }
+            if !report.reusedMachines.isEmpty { summary += " Used your existing \(report.reusedMachines.joined(separator: ", "))." }
+            alert = summary
+        } catch let error as ProjectBundle.ImportError {
+            alert = error.description
+        } catch {
+            alert = "Couldn't read the file: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Onboarding
+
+    static let onboardedKey = "didOnboard"
+
+    /// Shows the first-run guide if Burrow has nothing set up and hasn't shown it before.
+    func startOnboardingIfNeeded() {
+        guard config.machines.isEmpty, config.projects.isEmpty,
+              !UserDefaults.standard.bool(forKey: Self.onboardedKey) else { return }
+        reloadSSHAliases()
+        onboarding = .welcome
+    }
+
+    func onboardingImport() {
+        let chosen = sshAliases.filter(importChoices.contains)
+        if !chosen.isEmpty { importAliases(chosen) }
+        importChoices = []
+        onboardingMachine = config.machines.first?.id
+        onboarding = .project
+    }
+
+    func onboardingCreateProject() {
+        let name = onboardingProjectName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { onboardingProblem = "Give the project a name."; return }
+        guard let machine = onboardingMachine else { onboardingProblem = "Pick a machine."; return }
+        guard let target = try? HostPort(parsing: onboardingTarget) else {
+            onboardingProblem = "Enter where the port leads as host:port, e.g. db.internal:5432."
+            return
+        }
+        var edited = config
+        let projectID = edited.unusedID(preferring: name)
+        var project = Project(id: projectID, name: name)
+        edited.upsert(project)
+        project.tunnels = [Tunnel(id: edited.unusedID(preferring: "\(projectID.rawValue)-tunnel"),
+                                  name: target.host, machineID: machine,
+                                  kind: .local(bind: nil, port: onboardingPort, target: target))]
+        edited.upsert(project)
+        guard write(edited) else { return }
+        onboardingProblem = nil
+        apply(.project(projectID))
+        onboarding = .done
+    }
+
+    func finishOnboarding() {
+        UserDefaults.standard.set(true, forKey: Self.onboardedKey)
+        onboarding = nil
     }
 
     // MARK: Live port data

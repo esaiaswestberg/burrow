@@ -175,4 +175,62 @@ final class ResilienceIntegrationTests {
         await manager.shutdown()
         #expect(reported.last == ["p"])
     }
+
+    // MARK: Hooks and events
+
+    @Test func hooksRunOnceWhenUpAndAfterTurningOff() async throws {
+        let marker = server.directory.appending(path: "hooks.log")
+        box.config.projects[0].hooks = .init(
+            onUp: "echo \"$BURROW_EVENT|$BURROW_PROJECT|$BURROW_PROJECT_ID|$BURROW_PORTS\" >> '\(marker.path)'",
+            onDown: "echo \"$BURROW_EVENT\" >> '\(marker.path)'"
+        )
+        func lines() -> [String] {
+            ((try? String(contentsOf: marker, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+
+        await activate()
+        #expect(await eventually(5) { lines().count == 1 })
+        #expect(lines() == ["up|P|p|\(port)"])
+
+        // A reconnect isn't a new activation: onUp doesn't run again.
+        server.killSessions()
+        #expect(await eventually { self.manager.machineStates["test"] != .connected })
+        #expect(await eventually { self.isUp })
+        try await Task.sleep(for: .seconds(1))
+        #expect(lines().count == 1)
+
+        manager.setActive("p", false)
+        await manager.waitUntilIdle()
+        #expect(await eventually(5) { lines().count == 2 })
+        #expect(lines().last == "down")
+    }
+
+    @Test func eventsForLostReconnectedAndSkipped() async throws {
+        var events: [TunnelEvent] = []
+        manager.onEvent = { events.append($0) }
+
+        await activate()
+        server.killSessions()
+        #expect(await eventually { self.isUp && events.count >= 2 })
+        #expect(events.first == .connectionLost(machine: "test", name: "Test sshd",
+                                                reason: "Connection to 127.0.0.1 closed by remote host."))
+        #expect(events.dropFirst().first == .reconnected(machine: "test", name: "Test sshd"))
+
+        // A conflict is reported once, not on every health pass.
+        events.removeAll()
+        let busy = try freePort()
+        let holder = try PortHolder(port: busy)
+        box.config.projects[0].tunnels.append(Tunnel(
+            id: "busy", name: "Busy", machineID: "test",
+            kind: .local(bind: nil, port: busy, target: .init(host: "127.0.0.1", port: server.port))))
+        manager.configDidChange()
+        await manager.waitUntilIdle()
+        try await Task.sleep(for: .seconds(1.5)) // Several health passes.
+        let skipped = events.filter { if case .tunnelsSkipped = $0 { true } else { false } }
+        #expect(skipped.count == 1)
+        guard case .tunnelsSkipped(let project, let name, let reasons) = skipped.first else { return }
+        #expect(project == "p" && name == "P")
+        #expect(reasons.count == 1 && reasons[0].hasPrefix("Busy: 127.0.0.1:\(busy) is in use by "))
+        withExtendedLifetime(holder) {}
+    }
 }

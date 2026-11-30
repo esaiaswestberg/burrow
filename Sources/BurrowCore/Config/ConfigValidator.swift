@@ -46,6 +46,26 @@ public enum ConfigValidator {
             error("preferences.reconnect.maxBackoffSeconds", "must be at least 1")
         }
 
+        // Hotkeys: a bad one is ignored (warning), and two can't share a combination.
+        var hotkeys: [Hotkey: String] = [:]
+        func checkHotkey(_ text: String?, _ path: String) {
+            guard let text else { return }
+            do {
+                let hotkey = try Hotkey(parsing: text)
+                if let first = hotkeys[hotkey] {
+                    warning(path, "\(hotkey.symbolString) is already used by \(first); only that one works")
+                } else {
+                    hotkeys[hotkey] = path
+                }
+            } catch {
+                warning(path, "hotkey \(error.description); it's ignored")
+            }
+        }
+        checkHotkey(prefs.menuHotkey, "preferences.menuHotkey")
+        for (p, project) in config.projects.enumerated() {
+            checkHotkey(project.hotkey, "projects[\(p)].hotkey")
+        }
+
         var machineIDs: [EntityID: String] = [:]
         for (i, machine) in config.machines.enumerated() {
             let path = "machines[\(i)]"

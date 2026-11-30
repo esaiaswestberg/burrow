@@ -100,6 +100,14 @@ public final class TunnelManager {
     /// Called with the active projects (earliest first) whenever the user
     /// changes them, so the app can restore them on the next launch.
     @ObservationIgnored public var onActiveProjectsChanged: (([EntityID]) -> Void)?
+    /// Things worth telling the user about; the app shows them as notifications.
+    @ObservationIgnored public var onEvent: ((TunnelEvent) -> Void)?
+    /// Projects whose onUp hook ran during the current activation.
+    @ObservationIgnored private var hooksFired: Set<EntityID> = []
+    /// Projects turned off whose onDown hook runs once their tunnels are closed.
+    @ObservationIgnored private var pendingDownHooks: [Project] = []
+    /// Conflicts already reported, so a retry every 30 s doesn't repeat them.
+    @ObservationIgnored private var reportedConflicts: [EntityID: String] = [:]
 
     private struct Retry {
         /// The machine as configured when it failed; editing it clears the retry.
@@ -161,7 +169,10 @@ public final class TunnelManager {
             for machineID in machines { retries[machineID] = nil }
             forwardFailures = forwardFailures.filter { !machines.contains($0.key.machineID) }
         } else {
-            activeProjectIDs.remove(projectID)
+            if activeProjectIDs.remove(projectID) != nil, hooksFired.remove(projectID) != nil,
+               let project = configProvider().project(projectID) {
+                pendingDownHooks.append(project)
+            }
             activationOrder.removeAll { $0 == projectID }
         }
         onActiveProjectsChanged?(activationOrder)
@@ -237,6 +248,8 @@ public final class TunnelManager {
     public func shutdown() async {
         activeProjectIDs.removeAll()
         activationOrder.removeAll()
+        // Quitting doesn't run onDown hooks: the app is going away and can't wait for them.
+        hooksFired.removeAll()
         retries.removeAll()
         retryTimer?.cancel()
         requestReconcile()
@@ -278,6 +291,7 @@ public final class TunnelManager {
             repeat {
                 needsAnotherPass = false
                 await reconcile()
+                runHooks()
             } while needsAnotherPass
             reconcileTask = nil
         }
@@ -414,6 +428,9 @@ public final class TunnelManager {
             master = fresh
             if let retry = retries.removeValue(forKey: machineID), retry.attempts > 0 {
                 logs.add(.info, "Reconnected after \(retry.attempts) attempt(s)", machine: machineID)
+                if retry.startedWithLoss {
+                    onEvent?(.reconnected(machine: machineID, name: machine.name))
+                }
             }
             machineStates[machineID] = .connected
             // A fresh connection may succeed where the old one refused.
@@ -479,6 +496,12 @@ public final class TunnelManager {
         let ourPIDs = Set(masters.values.compactMap(\.pid))
 
         var clear: [ForwardKey: [Tunnel]] = [:]
+        var newlySkipped: [EntityID: (String, [String])] = [:]
+        defer {
+            for (id, skipped) in newlySkipped.sorted(by: { $0.key < $1.key }) {
+                onEvent?(.tunnelsSkipped(project: id, name: skipped.0, reasons: skipped.1))
+            }
+        }
         for (key, tunnels) in ordered {
             let endpoint = CollisionEngine.endpoint(of: tunnels[0])
             var reason: String?
@@ -493,7 +516,16 @@ public final class TunnelManager {
             }
             if let reason {
                 for tunnel in tunnels { tunnelStates[tunnel.id] = .conflict(reason) }
-                logs.add(.warning, "Skipped \(tunnels.map(\.name).joined(separator: ", ")): \(reason)", machine: key.machineID)
+                let fresh = tunnels.filter { reportedConflicts[$0.id] != reason }
+                if !fresh.isEmpty {
+                    logs.add(.warning, "Skipped \(fresh.map(\.name).joined(separator: ", ")): \(reason)", machine: key.machineID)
+                    for tunnel in fresh {
+                        reportedConflicts[tunnel.id] = reason
+                        if let project = location[tunnel.id]?.project {
+                            newlySkipped[project.id, default: (project.name, [])].1.append("\(tunnel.name): \(reason)")
+                        }
+                    }
+                }
             } else {
                 claimed.append((endpoint, tunnels[0]))
                 clear[key] = tunnels
@@ -546,6 +578,44 @@ public final class TunnelManager {
         requestReconcile()
     }
 
+    // MARK: Hooks
+
+    /// After each pass: run onUp for projects that just became fully up
+    /// (once per activation, not after every reconnect), and onDown for
+    /// projects turned off since.
+    private func runHooks() {
+        let config = configProvider()
+        for (tunnelID, _) in reportedConflicts {
+            if case .conflict = tunnelStates[tunnelID] {} else { reportedConflicts[tunnelID] = nil }
+        }
+        for project in config.projects where isActive(project.id) && !hooksFired.contains(project.id) {
+            guard status(of: project) == .up, !project.tunnels.filter(\.enabled).isEmpty else { continue }
+            hooksFired.insert(project.id)
+            if let command = project.hooks.onUp { launchHook(command, .up, project) }
+        }
+        let down = pendingDownHooks
+        pendingDownHooks.removeAll()
+        for project in down {
+            if let command = project.hooks.onDown { launchHook(command, .down, project) }
+        }
+    }
+
+    private func launchHook(_ command: String, _ event: HookRunner.Event, _ project: Project) {
+        logs.add(.info, "Running \(event == .up ? "onUp" : "onDown") hook for \(project.name): \(command)")
+        Task {
+            let result = await HookRunner.run(command, event: event, project: project)
+            guard let result else {
+                logs.add(.error, "\(project.name) \(event.rawValue) hook timed out after 30 seconds")
+                return
+            }
+            let output = (result.stdout + result.stderr).split(whereSeparator: \.isNewline).prefix(20)
+            for line in output { logs.add(.info, "hook: \(line)") }
+            if result.status != 0 {
+                logs.add(.warning, "\(project.name) \(event.rawValue) hook exited with status \(result.status)")
+            }
+        }
+    }
+
     // MARK: Reconnecting
 
     /// Records a failed or lost connection: schedules a reconnect with
@@ -553,11 +623,17 @@ public final class TunnelManager {
     private func connectionProblem(_ machine: Machine, reason: String, tunnels: [EntityID], lost: Bool) {
         let machineID = machine.id
         let settings = configProvider().preferences.reconnect
+        if lost, retries[machineID] == nil {
+            onEvent?(.connectionLost(machine: machineID, name: machine.name, reason: reason))
+        }
         let message = "\(lost ? "Connection lost" : "Couldn't connect"): \(reason)"
         let sentence = message.hasSuffix(".") ? String(message.dropLast()) : message
         guard settings.enabled, ReconnectPolicy.isRetryable(reason) else {
             retries[machineID] = Retry(machine: machine, reason: reason, tunnelMessage: message, notBefore: nil)
             machineStates[machineID] = .failed(reason)
+            if ["Authentication failed", "Permission denied", "was wrong"].contains(where: reason.contains) {
+                onEvent?(.loginFailed(machine: machineID, name: machine.name, reason: reason))
+            }
             for id in tunnels { tunnelStates[id] = .failed(message) }
             if !settings.enabled, ReconnectPolicy.isRetryable(reason) {
                 logs.add(.info, "Not reconnecting: turned off in preferences", machine: machineID)
