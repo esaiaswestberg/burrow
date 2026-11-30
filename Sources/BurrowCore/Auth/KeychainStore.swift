@@ -29,6 +29,10 @@ public struct KeychainStore: Sendable {
     }
 
     public func read(_ machine: EntityID, _ kind: Kind) -> String? {
+        KeychainAccess.serialized { readUnlocked(machine, kind) }
+    }
+
+    private func readUnlocked(_ machine: EntityID, _ kind: Kind) -> String? {
         var query = query(machine, kind)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -42,11 +46,15 @@ public struct KeychainStore: Sendable {
     public func contains(_ machine: EntityID, _ kind: Kind) -> Bool {
         var query = query(machine, kind)
         query[kSecReturnAttributes as String] = true
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        return KeychainAccess.serialized { SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess }
     }
 
     /// Saves or replaces the secret. `label` is what Keychain Access shows.
     public func save(_ secret: String, for machine: EntityID, _ kind: Kind, label: String) throws {
+        try KeychainAccess.serialized { try saveUnlocked(secret, for: machine, kind, label: label) }
+    }
+
+    private func saveUnlocked(_ secret: String, for machine: EntityID, _ kind: Kind, label: String) throws {
         let data = Data(secret.utf8)
         let status = SecItemUpdate(query(machine, kind) as CFDictionary,
                                    [kSecValueData as String: data, kSecAttrLabel as String: label] as CFDictionary)
@@ -62,7 +70,7 @@ public struct KeychainStore: Sendable {
     }
 
     public func delete(_ machine: EntityID, _ kind: Kind) {
-        SecItemDelete(query(machine, kind) as CFDictionary)
+        _ = KeychainAccess.serialized { SecItemDelete(query(machine, kind) as CFDictionary) }
     }
 
     public func deleteAll(for machine: EntityID) {
