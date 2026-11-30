@@ -10,7 +10,7 @@ final class TestSSHServer {
     static var isAvailable: Bool { FileManager.default.isExecutableFile(atPath: sshdPath) }
 
     let directory: URL
-    let port: Int
+    private(set) var port: Int
     let clientKey: URL
     /// A second authorized key, protected by ``passphrase``.
     let encryptedKey: URL
@@ -18,13 +18,15 @@ final class TestSSHServer {
     private var process = Process()
     private let configURL: URL
 
-    init() throws {
+    /// - Parameter fixedPort: a port to use instead of a free one; only for
+    ///   testing what happens when it's taken.
+    init(port fixedPort: Int? = nil) throws {
         directory = FileManager.default.temporaryDirectory
             .appending(path: "burrow-sshd-\(UUID().uuidString.prefix(8))", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        port = try freePort()
         clientKey = directory.appending(path: "client_key")
         encryptedKey = directory.appending(path: "encrypted_key")
+        configURL = directory.appending(path: "sshd_config")
 
         let hostKey = directory.appending(path: "host_key")
         try Self.keygen(hostKey)
@@ -34,36 +36,58 @@ final class TestSSHServer {
             .map { try String(contentsOf: $0.appendingPathExtension("pub"), encoding: .utf8) }
             .joined()
         try authorized.write(to: directory.appending(path: "authorized_keys"), atomically: true, encoding: .utf8)
-        let config = """
-            Port \(port)
-            ListenAddress 127.0.0.1
-            HostKey \(hostKey.path)
-            PidFile none
-            AuthorizedKeysFile \(directory.appending(path: "authorized_keys").path)
-            UsePAM no
-            StrictModes no
-            PasswordAuthentication no
-            KbdInteractiveAuthentication no
-            AllowTcpForwarding yes
-            """
-        configURL = directory.appending(path: "sshd_config")
-        try config.write(to: configURL, atomically: true, encoding: .utf8)
-        try start()
+
+        // freePort() releases the port before sshd binds it, so a test running
+        // in parallel can grab it in between. Then try another one.
+        var attempt = 0
+        while true {
+            attempt += 1
+            port = try fixedPort ?? freePort()
+            let config = """
+                Port \(port)
+                ListenAddress 127.0.0.1
+                HostKey \(hostKey.path)
+                PidFile none
+                AuthorizedKeysFile \(directory.appending(path: "authorized_keys").path)
+                UsePAM no
+                StrictModes no
+                PasswordAuthentication no
+                KbdInteractiveAuthentication no
+                AllowTcpForwarding yes
+                """
+            try config.write(to: configURL, atomically: true, encoding: .utf8)
+            do {
+                try start()
+                return
+            } catch where fixedPort == nil && attempt < 5 {
+                continue
+            }
+        }
     }
 
     /// Starts (or restarts, after ``stop()``) sshd on the same port and keys.
+    ///
+    /// Waits until this sshd itself is listening. Answering on the port isn't
+    /// enough: if another test's sshd got the port first, ours exits and the
+    /// other one answers instead.
     func start() throws {
         process = Process()
         process.executableURL = URL(fileURLWithPath: Self.sshdPath)
         process.arguments = ["-D", "-f", configURL.path, "-E", directory.appending(path: "sshd.log").path]
         try process.run()
 
-        // Wait until it accepts connections.
+        let pid = process.processIdentifier
         for _ in 0..<100 {
-            if (try? readBanner(port: port)) != nil { return }
+            guard process.isRunning else { break }
+            if PortScanner.listeners().contains(where: { $0.pid == pid && $0.port == port }) { return }
             usleep(50_000)
         }
-        throw TestError("sshd didn't start; see \(directory.path)/sshd.log")
+        let log = (try? String(contentsOf: directory.appending(path: "sshd.log"), encoding: .utf8)) ?? ""
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        throw TestError("sshd didn't start on port \(port): \(log.trimmingCharacters(in: .whitespacesAndNewlines))")
     }
 
     deinit {

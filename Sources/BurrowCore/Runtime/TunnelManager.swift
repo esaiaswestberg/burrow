@@ -59,11 +59,15 @@ public final class TunnelManager {
         public var probeTimeout: Duration = .seconds(5)
         /// Randomize reconnect delays slightly.
         public var jitter = true
+        /// How long a login may take, including time spent typing at prompts.
+        public var connectTimeout: Duration = .seconds(180)
 
-        public init(healthInterval: Duration = .seconds(30), probeTimeout: Duration = .seconds(5), jitter: Bool = true) {
+        public init(healthInterval: Duration = .seconds(30), probeTimeout: Duration = .seconds(5), jitter: Bool = true,
+                    connectTimeout: Duration = .seconds(180)) {
             self.healthInterval = healthInterval
             self.probeTimeout = probeTimeout
             self.jitter = jitter
+            self.connectTimeout = connectTimeout
         }
     }
 
@@ -419,7 +423,7 @@ public final class TunnelManager {
             }
             masters[machineID] = fresh
             do {
-                try await fresh.start(directory: directory)
+                try await fresh.start(directory: directory, timeout: timing.connectTimeout)
             } catch {
                 masters[machineID] = nil
                 connectionProblem(machine, reason: error.description, tunnels: tunnelIDs, lost: false)

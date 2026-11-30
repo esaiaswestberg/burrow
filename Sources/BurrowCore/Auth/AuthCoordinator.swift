@@ -137,6 +137,7 @@ public final class AuthCoordinator {
             let attempt = session.asked[kind, default: 0] + 1
             session.asked[kind] = attempt
             isRetry = attempt > 1
+            logs.add(.info, "ssh asks for the \(kind.rawValue)\(isRetry ? " again" : "")", machine: machine.id)
             if attempt == 1, let saved = keychain.read(machine.id, kind) {
                 session.answeredFromKeychain.insert(kind)
                 sessions[request.token] = session

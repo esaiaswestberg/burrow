@@ -39,6 +39,8 @@ final class AuthIntegrationTests {
     let keychain = KeychainStore(service: "io.github.esaiaswestberg.burrow.tests.\(UUID().uuidString)")
     let knownHosts: URL
     let auth: AuthCoordinator
+    /// Shared by the coordinator and the manager, so a failure shows the whole story.
+    let logs = LogStore()
     var config = BurrowConfig()
 
     /// burrow-askpass is built next to the test bundle.
@@ -53,7 +55,7 @@ final class AuthIntegrationTests {
         try directory.prepare()
         knownHosts = server.directory.appending(path: "fresh_known_hosts")
         auth = try AuthCoordinator(helperPath: Self.helperPath, socketPath: "\(directory.path)/askpass",
-                                   keychain: keychain, logs: LogStore())
+                                   keychain: keychain, logs: logs)
     }
 
     deinit {
@@ -61,18 +63,28 @@ final class AuthIntegrationTests {
         try? FileManager.default.removeItem(atPath: directory.path)
     }
 
+    /// Everything Burrow and ssh logged, for failure messages.
+    var transcript: Comment {
+        Comment(rawValue: "log:\n" + logs.entries.map { "  \($0.message)" }.joined(separator: "\n"))
+    }
+
     /// Activates one project with one tunnel through the passphrase machine.
-    func connect(_ presenter: ScriptedPresenter, timing: TunnelManager.Timing = .init()) async throws -> (TunnelManager, Int) {
+    /// A stuck login fails after 30 s rather than the app's 3 minutes; with
+    /// `verbose`, ssh's own debug output lands in the log.
+    func connect(_ presenter: ScriptedPresenter, timing: TunnelManager.Timing = .init(connectTimeout: .seconds(30)),
+                 verbose: Bool = false) async throws -> (TunnelManager, Int) {
         auth.presenter = presenter
         let port = try freePort()
+        var machine = server.encryptedMachine(knownHosts: knownHosts)
+        if verbose { machine.options["LogLevel"] = "DEBUG1" }
         config = BurrowConfig(
-            machines: [server.encryptedMachine(knownHosts: knownHosts)],
+            machines: [machine],
             projects: [Project(id: "p", name: "P", tunnels: [
                 Tunnel(id: "t", name: "t", machineID: "test",
                        kind: .local(bind: nil, port: port, target: .init(host: "127.0.0.1", port: server.port))),
             ])]
         )
-        let manager = TunnelManager(directory: directory, auth: auth, timing: timing) { [unowned self] in self.config }
+        let manager = TunnelManager(logs: logs, directory: directory, auth: auth, timing: timing) { [unowned self] in self.config }
         manager.setActive("p", true)
         await manager.waitUntilIdle()
         return (manager, port)
@@ -110,8 +122,8 @@ final class AuthIntegrationTests {
         let presenter = ScriptedPresenter([
             .init(answer: "yes"), .init(answer: "wrong", save: true), .init(answer: TestSSHServer.passphrase, save: true),
         ])
-        let (manager, _) = try await connect(presenter)
-        #expect(manager.tunnelStates["t"] == .up)
+        let (manager, _) = try await connect(presenter, verbose: true)
+        #expect(manager.tunnelStates["t"] == .up, transcript)
         #expect(presenter.kinds == ["hostKey", "passphrase", "passphrase(retry)"])
         // The answer that worked is the one saved.
         #expect(keychain.read("test", .passphrase) == TestSSHServer.passphrase)
@@ -121,9 +133,9 @@ final class AuthIntegrationTests {
     @Test func staleSavedPassphraseIsReplaced() async throws {
         try keychain.save("outdated", for: "test", .passphrase, label: "test")
         let presenter = ScriptedPresenter([.init(answer: "yes"), .init(answer: TestSSHServer.passphrase, save: true)])
-        let (manager, _) = try await connect(presenter)
+        let (manager, _) = try await connect(presenter, verbose: true)
 
-        #expect(manager.tunnelStates["t"] == .up)
+        #expect(manager.tunnelStates["t"] == .up, transcript)
         // The saved one was tried silently first; ssh asking again is the retry.
         #expect(presenter.kinds == ["hostKey", "passphrase(retry)"])
         #expect(keychain.read("test", .passphrase) == TestSSHServer.passphrase)
@@ -158,7 +170,7 @@ final class AuthIntegrationTests {
 
     @Test func cancelledLoginIsNotRetriedOnItsOwn() async throws {
         let presenter = ScriptedPresenter([.init(answer: "yes"), .cancel])
-        let (manager, _) = try await connect(presenter, timing: .init(healthInterval: .milliseconds(200), jitter: false))
+        let (manager, _) = try await connect(presenter, timing: .init(healthInterval: .milliseconds(200), jitter: false, connectTimeout: .seconds(30)))
         #expect(manager.machineStates["test"] == .failed("Login cancelled"))
         #expect(manager.nextAttempt(for: "test") == nil)
 
