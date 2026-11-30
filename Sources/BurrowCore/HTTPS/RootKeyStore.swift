@@ -18,6 +18,13 @@ public struct RootKeyError: Error, CustomStringConvertible {
 
 /// Keeps the key in the login Keychain as a non-extractable P-256 key: it can
 /// sign, but its private part can't be copied out of Keychain.
+///
+/// How firmly macOS enforces "non-extractable" for the app that created the
+/// key varies: macOS 27 refuses to export it, macOS 15 still lets Burrow
+/// itself export it. Other apps can't use or read the key without the user's
+/// approval (the Keychain access list), which is the protection Burrow
+/// relies on. A Secure Enclave key would be stronger; that was considered and
+/// left out (it doesn't survive moving to a new Mac, and CI can't test it).
 public struct KeychainRootKeyStore: RootKeyStore {
     /// Identifies the key; tests use their own.
     public var tag: String

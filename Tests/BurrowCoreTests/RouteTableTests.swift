@@ -121,3 +121,48 @@ import Testing
         #expect(RouteTable.split("/x?a=1#f") == ("/x", "?a=1"))
     }
 }
+
+import NIOHTTP1
+
+@Suite struct ProxyHeaderTests {
+    let match = RouteTable(
+        config: BurrowConfig(projects: [Project(id: "p", name: "P", sites: [
+            LocalSite(id: "s", port: 3000, route: HTTPSRoute(domain: "shop.test", path: "/api", stripPath: true)),
+        ])]),
+        activeProjects: ["p"]
+    ).match(host: "shop.test", target: "/api/x?y=1")!
+
+    @Test func dropsHopByHopAndRewritesForwardedHeaders() {
+        let head = HTTPRequestHead(version: .http1_1, method: .POST, uri: "/api/x?y=1", headers: [
+            "Host": "shop.test", "Connection": "keep-alive, X-Secret", "X-Secret": "drop me", "Keep-Alive": "5",
+            "Transfer-Encoding": "chunked", "X-Forwarded-For": "10.0.0.1", "X-Forwarded-Proto": "http",
+            "Cookie": "a=1", "Content-Type": "application/json",
+        ])
+        let out = ProxyHandler.upstreamHead(head, match: match, originalHost: "shop.test",
+                                            clientAddress: "127.0.0.1", localPort: 443, upgrade: false)
+        #expect(out.uri == "/x?y=1")
+        #expect(out.method == .POST)
+        #expect(out.headers["host"] == ["shop.test"])
+        #expect(out.headers["x-secret"].isEmpty, "named in Connection, so hop-by-hop")
+        #expect(out.headers["keep-alive"].isEmpty && out.headers["transfer-encoding"].isEmpty)
+        #expect(out.headers["x-forwarded-for"] == ["10.0.0.1, 127.0.0.1"])
+        #expect(out.headers["x-forwarded-proto"] == ["https"])
+        #expect(out.headers["x-forwarded-host"] == ["shop.test"])
+        #expect(out.headers["x-forwarded-port"] == ["443"])
+        #expect(out.headers["connection"] == ["close"])
+        #expect(out.headers["cookie"] == ["a=1"])
+        #expect(out.headers["content-type"] == ["application/json"])
+    }
+
+    @Test func keepsUpgradeHeadersForWebSockets() {
+        let head = HTTPRequestHead(version: .http1_1, method: .GET, uri: "/api/ws", headers: [
+            "Host": "shop.test", "Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Key": "abc",
+        ])
+        let out = ProxyHandler.upstreamHead(head, match: match, originalHost: "shop.test",
+                                            clientAddress: nil, localPort: 443, upgrade: true)
+        #expect(out.headers["connection"] == ["Upgrade"])
+        #expect(out.headers["upgrade"] == ["websocket"])
+        #expect(out.headers["sec-websocket-key"] == ["abc"])
+        #expect(out.headers["x-forwarded-for"].isEmpty)
+    }
+}
