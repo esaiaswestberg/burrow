@@ -17,7 +17,7 @@ import X509
 /// resolver doesn't), and the WebSocket client connects to 127.0.0.1 while
 /// sending the name for TLS. Nothing touches system trust or /etc/resolver.
 @Suite(.serialized)
-final class HTTPSProxyIntegrationTests {
+final class HTTPSProxyIntegrationTests: Sendable {
     let directory = FileManager.default.temporaryDirectory.appending(path: "burrow-proxy-\(UUID().uuidString)")
     let ca: LocalCA
     let root: Certificate
