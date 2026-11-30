@@ -232,6 +232,61 @@ final class ProjectDraft {
         project.tunnels.swapAt(index, target)
     }
 
+    // MARK: HTTPS
+
+    /// Turns HTTPS on or off for a local tunnel. Off keeps the settings aside,
+    /// so turning it back on before saving restores them; first time on, the
+    /// domain is suggested from the project and tunnel names.
+    func setHTTPS(_ on: Bool, for id: EntityID, in config: BurrowConfig) {
+        guard let index = project.tunnels.firstIndex(where: { $0.id == id }) else { return }
+        if on {
+            guard project.tunnels[index].https == nil else { return }
+            project.tunnels[index].https = setAsideHTTPS.removeValue(forKey: id)
+                ?? HTTPSRoute(domain: suggestedDomain(for: project.tunnels[index].name, in: config))
+        } else if let https = project.tunnels[index].https {
+            setAsideHTTPS[id] = https
+            project.tunnels[index].https = nil
+        }
+    }
+
+    /// `<project>.test`, or `<name>.<project>.test` once that's taken.
+    func suggestedDomain(for name: String, in config: BurrowConfig) -> String {
+        func slug(_ text: String) -> String {
+            let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).lowercased()
+            let mapped = folded.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" }
+            return String(mapped).split(separator: "-").joined(separator: "-")
+        }
+        var withDraft = config
+        withDraft.upsert(project)
+        let used = Set(withDraft.projects.flatMap { project in
+            project.tunnels.compactMap { $0.https?.normalizedDomain } + project.sites.map(\.route.normalizedDomain)
+        })
+        let base = (slug(project.name).isEmpty ? "app" : slug(project.name)) + ".test"
+        if !used.contains(base) { return base }
+        let named = (slug(name).isEmpty ? "site" : slug(name)) + "." + base
+        var candidate = named
+        var counter = 2
+        while used.contains(candidate) {
+            candidate = "\(counter)-\(named)"
+            counter += 1
+        }
+        return candidate
+    }
+
+    // MARK: Local sites
+
+    func addSite(in config: BurrowConfig) {
+        var withDraft = config
+        withDraft.upsert(project)
+        let id = withDraft.unusedID(preferring: "\(project.id.rawValue)-site")
+        project.sites.append(LocalSite(id: id, name: "Site \(project.sites.count + 1)", port: 3000,
+                                       route: HTTPSRoute(domain: suggestedDomain(for: "site \(project.sites.count + 1)", in: config))))
+    }
+
+    func removeSite(_ id: EntityID) {
+        project.sites.removeAll { $0.id == id }
+    }
+
     /// Switches a tunnel's type, keeping its port and bind and a sensible target.
     func setKind(_ kind: Tunnel.KindName, of id: EntityID) {
         guard let index = project.tunnels.firstIndex(where: { $0.id == id }) else { return }
@@ -315,5 +370,23 @@ extension Tunnel {
             case let .dynamic(_, port): kind = .dynamic(bind: bind, port: port)
             }
         }
+    }
+}
+
+extension HTTPSRoute {
+    /// The path as text; empty means the whole domain.
+    var pathText: String {
+        get { path ?? "" }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespaces)
+            path = trimmed.isEmpty ? nil : trimmed
+        }
+    }
+
+    /// `https://domain[:port]/path` for opening in a browser; nil for wildcards.
+    func url(httpsPort: Int) -> URL? {
+        guard !DomainName.isWildcard(domain), DomainName.problem(domain) == nil else { return nil }
+        let port = httpsPort == 443 ? "" : ":\(httpsPort)"
+        return URL(string: "https://\(normalizedDomain)\(port)\(normalizedPath == "/" ? "/" : normalizedPath + "/")")
     }
 }

@@ -69,9 +69,12 @@ public struct EntityIssues: Sendable {
     /// Issues on a project's tunnels, keyed by tunnel id, then field
     /// (`""` for the tunnel as a whole, `local.port`, …).
     public var tunnels: [EntityID: [String: [ConfigIssue]]] = [:]
+    /// Issues on a project's local sites, keyed by site id, then field.
+    public var sites: [EntityID: [String: [ConfigIssue]]] = [:]
 
     public var all: [ConfigIssue] {
         fields.values.flatMap { $0 } + tunnels.values.flatMap { $0.values.flatMap { $0 } }
+            + sites.values.flatMap { $0.values.flatMap { $0 } }
     }
 
     public var hasErrors: Bool { all.contains { $0.severity == .error } }
@@ -97,17 +100,25 @@ public struct EntityIssues: Sendable {
         var result = EntityIssues()
         for issue in ConfigValidator.validate(edited) {
             guard let field = Self.field(issue.path, prefix: "projects[\(index)]") else { continue }
-            if field.hasPrefix("tunnels["), let close = field.firstIndex(of: "]"),
-               let t = Int(field[field.index(field.startIndex, offsetBy: 8)..<close]),
-               project.tunnels.indices.contains(t) {
-                var rest = String(field[field.index(after: close)...])
-                if rest.hasPrefix(".") { rest.removeFirst() }
+            if let (t, rest) = Self.element(field, list: "tunnels"), project.tunnels.indices.contains(t) {
                 result.tunnels[project.tunnels[t].id, default: [:]][rest, default: []].append(issue)
+            } else if let (s, rest) = Self.element(field, list: "sites"), project.sites.indices.contains(s) {
+                result.sites[project.sites[s].id, default: [:]][rest, default: []].append(issue)
             } else {
                 result.fields[field, default: []].append(issue)
             }
         }
         return result
+    }
+
+    /// `tunnels[3].local.port` with list `tunnels` → (3, `local.port`).
+    static func element(_ field: String, list: String) -> (Int, String)? {
+        guard field.hasPrefix(list + "["), let close = field.firstIndex(of: "]"),
+              let index = Int(field[field.index(field.startIndex, offsetBy: list.count + 1)..<close])
+        else { return nil }
+        var rest = String(field[field.index(after: close)...])
+        if rest.hasPrefix(".") { rest.removeFirst() }
+        return (index, rest)
     }
 
     /// `machines[2].port` with prefix `machines[2]` → `port`; nil if unrelated.

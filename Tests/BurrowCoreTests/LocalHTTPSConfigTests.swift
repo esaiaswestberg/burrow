@@ -120,7 +120,7 @@ import Testing
     @Test func realDomainsAndBonjourNamesWarn() {
         let issues = ConfigValidator.validate(config(
             [web("a", https: HTTPSRoute(domain: "dev.prisgruvan.se")),
-             web("b", port: 1, https: HTTPSRoute(domain: "printer.local"))]))
+             web("b", port: 5001, https: HTTPSRoute(domain: "printer.local"))]))
         #expect(issues.errors.isEmpty)
         #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[0].https.domain", "projects[0].tunnels[1].https.domain"])
         #expect(issues.warnings[0].message.contains("real site"))
@@ -130,7 +130,7 @@ import Testing
     @Test func badDomainsPathsAndKindsAreErrors() {
         let issues = ConfigValidator.validate(config(
             [web("a", https: HTTPSRoute(domain: "nodot")),
-             web("b", port: 1, https: HTTPSRoute(domain: "b.test", path: "api")),
+             web("b", port: 5001, https: HTTPSRoute(domain: "b.test", path: "api")),
              web("c", kind: .remote(bind: nil, port: 9000, target: .init(host: "localhost", port: 3000)),
                  https: HTTPSRoute(domain: "c.test")),
              web("d", kind: .dynamic(bind: nil, port: 1080), https: HTTPSRoute(domain: "d.test", path: "/x/../y"))]))
@@ -146,8 +146,8 @@ import Testing
     @Test func duplicateRoutesInAProjectWarn() {
         let issues = ConfigValidator.validate(config(
             [web("a", https: HTTPSRoute(domain: "shop.test", path: "/api/")),
-             web("b", port: 1, https: HTTPSRoute(domain: "Shop.Test", path: "/api")),
-             web("off", port: 2, https: HTTPSRoute(domain: "shop.test")).disabled()],
+             web("b", port: 5001, https: HTTPSRoute(domain: "Shop.Test", path: "/api")),
+             web("off", port: 5002, https: HTTPSRoute(domain: "shop.test")).disabled()],
             sites: [LocalSite(id: "s", port: 4000, route: HTTPSRoute(domain: "shop.test"))]))
         #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[1].https"])
         #expect(issues.warnings[0].message.contains("shop.test/api is also served by a (tunnels[0])"))
@@ -167,17 +167,31 @@ import Testing
             "projects[0].sites[1].id",
             "projects[0].sites[1].port",
         ])
-        #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[0].local.port"])
+        // The proxy's port, and (443 < 1024) the low-port warning.
+        #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[0].local.port", "projects[0].tunnels[0].local.port"])
     }
 
     @Test func proxyPortsDontMatterWithoutRoutesOrWhenOff() {
-        #expect(ConfigValidator.validate(config([web("on443", port: 443, https: nil)])).isEmpty)
         var prefs = Preferences()
+        prefs.localHTTPS.httpsPort = 8443
+        #expect(ConfigValidator.validate(config([web("on8443", port: 8443, https: nil)], preferences: prefs)).isEmpty)
         prefs.localHTTPS.enabled = false
         let issues = ConfigValidator.validate(config(
-            [web("on443", port: 443, https: nil), web("w", port: 1, https: HTTPSRoute(domain: "w.test"))],
+            [web("on8443", port: 8443, https: nil), web("w", port: 5001, https: HTTPSRoute(domain: "w.test"))],
             preferences: prefs))
         #expect(issues.isEmpty)
+    }
+
+    @Test func siteIssuesAreScopedToTheirSite() {
+        let project = Project(id: "p", name: "P", sites: [
+            LocalSite(id: "good", port: 3000, route: HTTPSRoute(domain: "good.test")),
+            LocalSite(id: "bad", port: 0, route: HTTPSRoute(domain: "nodot")),
+        ])
+        let issues = EntityIssues.of(project: project, in: BurrowConfig())
+        #expect(issues.sites["good"] == nil)
+        #expect(Set(issues.sites["bad"]?.keys.map { $0 } ?? []) == ["port", "domain"])
+        #expect(issues.fields.isEmpty)
+        #expect(issues.hasErrors)
     }
 
     // MARK: Import

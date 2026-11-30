@@ -165,6 +165,28 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(quit)
     }
 
+    /// "https://…" items that open the project's HTTPS domains (not wildcards).
+    private func addSiteLinks(_ project: Project, config: BurrowConfig, to menu: NSMenu) {
+        let https = config.preferences.localHTTPS
+        guard https.enabled else { return }
+        let routes = project.tunnels.filter { $0.enabled && $0.kindName == .local }.compactMap(\.https)
+            + project.sites.filter(\.enabled).map(\.route)
+        for route in routes {
+            guard let url = route.url(httpsPort: https.httpsPort) else { continue }
+            let item = action("https://" + route.displayName, #selector(openSite(_:)))
+            item.indentationLevel = 1
+            item.representedObject = url
+            item.image = symbol("safari", color: .secondaryLabelColor)
+            item.toolTip = "Open in your browser"
+            menu.addItem(item)
+        }
+    }
+
+    @objc private func openSite(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     private func addProject(_ project: Project, config: BurrowConfig, to menu: NSMenu) {
         let item = action(project.name, #selector(toggleProject(_:)))
         item.representedObject = project.id
@@ -180,13 +202,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             item.keyEquivalentModifierMask = mask
         }
         let enabled = project.tunnels.filter(\.enabled)
-        item.isEnabled = !enabled.isEmpty
+        // A project with only local sites (no tunnels) can still be turned on.
+        item.isEnabled = !enabled.isEmpty || project.sites.contains(where: \.enabled)
 
         switch tunnelManager.status(of: project) {
         case .inactive:
             item.state = .off
             item.toolTip = enabled.isEmpty
-                ? "No enabled tunnels"
+                ? (project.sites.contains(where: \.enabled) ? "Click to serve its sites" : "No enabled tunnels")
                 : "\(enabled.count) tunnel\(enabled.count == 1 ? "" : "s"): click to connect"
         case .starting:
             item.state = .mixed
@@ -208,6 +231,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         // Explain problems right under the project.
         guard tunnelManager.isActive(project.id) else { return }
+        addSiteLinks(project, config: config, to: menu)
         for tunnel in enabled {
             let line: NSMenuItem
             switch tunnelManager.tunnelStates[tunnel.id] {

@@ -36,8 +36,16 @@ import Testing
         #expect(issues.errors.map(\.path) == ["projects[0].tunnels[0].local.port", "projects[0].tunnels[0].local.to"])
     }
 
-    @Test func lowPortsAreAllowed() {
-        #expect(ConfigValidator.validate(config(tunnels: [local(port: 80)])).isEmpty)
+    @Test func lowLoopbackPortsWarn() {
+        // macOS refuses ports below 1024 on 127.0.0.1 for ordinary apps.
+        let issues = ConfigValidator.validate(config(tunnels: [local(port: 80)]))
+        #expect(issues.errors.isEmpty)
+        #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[0].local.port"])
+        #expect(issues.warnings.first?.message.contains("below 1024") == true)
+        // On all addresses it works (with the exposure warning instead), and 1024 is fine.
+        let wildcard = ConfigValidator.validate(config(tunnels: [local(port: 80, bind: "0.0.0.0")]))
+        #expect(wildcard.warnings.map(\.path) == ["projects[0].tunnels[0].local.bind"])
+        #expect(ConfigValidator.validate(config(tunnels: [local(port: 1024)])).isEmpty)
     }
 
     @Test func unknownMachineIsOnlyAWarning() {

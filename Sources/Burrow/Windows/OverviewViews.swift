@@ -76,6 +76,8 @@ struct PortOverview: View {
         var listen: String
         var port: Int
         var target: String
+        /// `https://…` for tunnels and sites served over HTTPS.
+        var domain: String
         var status: String
         var notes: String
         var noteIsProblem: Bool
@@ -84,7 +86,7 @@ struct PortOverview: View {
     private var rows: [PortRow] {
         let config = model.config
         let all = config.projects.flatMap { project in project.tunnels.map { (project, $0) } }
-        return all.map { project, tunnel in
+        let tunnels = all.map { project, tunnel in
             let endpoint = CollisionEngine.endpoint(of: tunnel)
             var notes: [String] = []
             var problem = false
@@ -118,9 +120,21 @@ struct PortOverview: View {
                 machine: config.machine(tunnel.machineID)?.name ?? "Missing",
                 kind: tunnel.kindName.label, listen: endpoint.side == .local ? "This Mac" : "Server",
                 port: tunnel.port, target: tunnel.target?.description ?? "SOCKS",
+                domain: tunnel.https.map { "https://" + $0.displayName } ?? "",
                 status: status, notes: notes.joined(separator: "; "), noteIsProblem: problem
             )
-        }.sorted(using: model.portSortOrder)
+        }
+        // Local sites: a port on this Mac, served over HTTPS while the project is on.
+        let sites = config.projects.flatMap { project in
+            project.sites.map { site in
+                PortRow(id: site.id, project: project.name, tunnel: site.displayName, machine: "—",
+                        kind: "Site", listen: "This Mac", port: site.port, target: "—",
+                        domain: "https://" + site.route.displayName,
+                        status: !site.enabled ? "Disabled" : model.tunnels.isActive(project.id) ? "Served" : "Off",
+                        notes: "", noteIsProblem: false)
+            }
+        }
+        return (tunnels + sites).sorted(using: model.portSortOrder)
     }
 
     var body: some View {
@@ -133,8 +147,13 @@ struct PortOverview: View {
                 TableColumn("Project", value: \.project).width(min: 60, ideal: 100)
                 TableColumn("Machine", value: \.machine).width(min: 60, ideal: 100)
                 TableColumn("Target", value: \.target).width(min: 60, ideal: 120)
+                TableColumn("Domain", value: \.domain) { row in
+                    Text(row.domain).help(row.domain)
+                }
+                .width(min: 60, ideal: 140)
                 TableColumn("Status", value: \.status) { row in
-                    Text(row.status).foregroundStyle(row.status == "Up" ? .green : row.status == "Failed" ? .red : .primary)
+                    Text(row.status).foregroundStyle(row.status == "Up" || row.status == "Served" ? .green
+                                                     : row.status == "Failed" ? .red : .primary)
                 }
                 .width(min: 60, ideal: 70)
                 TableColumn("Notes", value: \.notes) { row in

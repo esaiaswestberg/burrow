@@ -12,6 +12,7 @@ Burrow keeps the SSH tunnels you use every day in the menu bar. You set up **mac
 - **Logins handled.** Key passphrases, passwords, 2FA codes and host key checks are asked in native dialogs, and secrets can be saved in Keychain.
 - **Stays up.** Reconnects with backoff after drops, sleep and network changes, re-checks forwards in the background, and brings your projects back when it starts.
 - **Plain-text config.** Everything lives in `~/.config/burrow/config.yaml`, which you can edit by hand or keep in your dotfiles. Burrow reloads it on save.
+- **Local HTTPS.** Give a tunnel (or any port on your Mac) a domain like `shop.test`, and `https://shop.test` works in every browser: Burrow answers DNS for it, serves a trusted certificate from its own local certificate authority, and proxies to the port, WebSockets and HTTP/2 included.
 - Notifications, global hotkeys, hooks that run when a project comes up or goes down, project import and export, and launch at login.
 
 ## Install
@@ -69,9 +70,27 @@ Hooks run with `/bin/zsh -lc` and get `BURROW_PROJECT`, `BURROW_PROJECT_ID`, `BU
 
 Passwords and passphrases are never written to the config file. Burrow keeps them in your login Keychain, and only after a login with them has worked.
 
+## Local HTTPS
+
+In a project, tick **HTTPS** on a local tunnel and give it a domain, optionally with a path such as `/api`. For a dev server running on your Mac itself, use **Add Site** under Local Sites instead. The first time, Burrow opens a short setup:
+
+1. It creates its own certificate authority and asks macOS to trust it (your password).
+2. It writes a file in `/etc/resolver` for each domain so the name points to this Mac (an administrator password).
+
+After that, `https://<domain>` reaches the port whenever the project is on. Turned off, the domain shows a Burrow page saying so, which reloads by itself. The Burrow menu lists each domain under its project.
+
+- **Names:** any domain works. Names under `.test` can never be real sites; a real domain such as `dev.example.com` hides the real site on this Mac while Burrow serves it, and the editor warns about that. A wildcard like `*.shop.test` covers one label (`acme.shop.test`).
+- **Host header:** dev servers see the real domain by default. If one rejects it (Vite says "Blocked request … not allowed"), choose **Host header → localhost** for that tunnel, or allow the name in the server's config.
+- **Firefox and browsers based on it** (Zen, LibreWolf, Floorp, Waterfox) read macOS's certificates only when they start: quit and reopen them after setting up, or they keep warning about the certificate. The same goes after Remove Everything.
+- **Other tools:** Safari and Chrome trust Burrow's certificates right away. **Settings → Certificates and DNS… → Other browsers and tools** checks Firefox and gives the lines to add to `~/.zshrc` for Node, Bun, Deno, curl and Python.
+- **Ports:** HTTPS on 443 and a redirect from 80 by default, both changeable in Settings. They're only reachable from this Mac.
+- **Removing it:** **Remove Everything…** in the same window stops serving, removes Burrow's `/etc/resolver` files, and untrusts and deletes its certificates.
+
+The certificate authority's private key stays in your login Keychain. Anyone holding it could make certificates your Mac trusts for any site, so Burrow never exports it, and Remove Everything deletes it.
+
 ## Limits
 
-- Ports below 1024 work without a helper on current macOS, which allows unprivileged binds. If a bind still fails, Burrow says so rather than asking for admin rights.
+- macOS lets ordinary apps use ports below 1024 only on all network addresses, so a tunnel on such a port (bound to 127.0.0.1) can't start; the editor warns about it. Serve it at `https://<domain>` with Local HTTPS instead, which handles ports 443 and 80 without admin rights.
 - Burrow isn't sandboxed: it runs ssh and your hook commands, and looks up which process holds a port.
 
 ## Building from source

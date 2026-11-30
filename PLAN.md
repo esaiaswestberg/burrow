@@ -443,6 +443,11 @@ Validation: the same domain and path claimed twice among active projects is a co
     - Settings gained a Local HTTPS section (on/off, HTTPS port, HTTP redirect and its port, "Certificates and DNS…").
     - Tests cover DNS (dig over UDP and TCP, forwarding, SERVFAIL), resolver files (temporary folder, current user) and the service end to end (fake trust; curl through the real proxy). The real password prompts, trust and browsers need a manual run on a Mac.
 15. **UI and release.** Tunnel HTTPS section, menu links, Port Overview, Settings and trust helpers, docs, Burrow 1.1.
+    - Editor: local tunnels have an HTTPS checkbox with domain, path, Strip path and Host header (keep the domain, or `localhost:<port>`), an Open button and a link to the setup window. Turning it off keeps the settings aside until saving. The first domain suggested is `<project>.test`, then `<name>.<project>.test`. Projects have a Local Sites section (name, port on this Mac, the same HTTPS fields). Site issues are scoped per site (`EntityIssues.sites`).
+    - Menu: an active project lists its HTTPS domains (not wildcards) as "https://…" items that open the browser. A project with only sites can be turned on.
+    - Port Overview: a Domain column and a row per local site.
+    - Setup window: "Other browsers and tools": Firefox's `security.enterprise_roots.enabled` per profile (read from `user.js`/`prefs.js`, never changed), the shell lines with Copy, and the root certificate in Finder.
+    - Validator: local and SOCKS tunnels below port 1024 on loopback warn that macOS won't let them start.
 
 ### 12.5 Testing
 

@@ -191,6 +191,13 @@ public enum ConfigValidator {
                     warning("\(path).\(kindKey).bind",
                             "localhost binds 127.0.0.1 and ::1, which can hide a busy port; use 127.0.0.1")
                 }
+                // macOS lets ordinary apps listen below 1024 only on all
+                // addresses; ssh binding 127.0.0.1 gets "permission denied".
+                let loopbackBind = tunnel.kind.bindAddress.map { !wildcardBinds.contains($0) } ?? true
+                if kindKey != "remote", validPorts.contains(port), port < 1024, loopbackBind {
+                    warning("\(path).\(kindKey).port",
+                            "macOS only lets apps use ports below 1024 on all network addresses, so this tunnel can't start on \(port). Use a port above 1023, or serve it at https://<domain> with Local HTTPS.")
+                }
                 if kindKey != "remote", let owner = proxyPorts[port] {
                     warning("\(path).\(kindKey).port", "\(port) is \(owner); only one of them can listen on it")
                 }

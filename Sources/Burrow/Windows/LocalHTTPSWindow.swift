@@ -38,6 +38,10 @@ struct LocalHTTPSView: View {
                 }
             }
 
+            if service.hasRoot {
+                OtherToolsSection(ca: service.ca)
+            }
+
             if !service.conflicts.isEmpty {
                 Label("Another tool already has /etc/resolver files for \(service.conflicts.joined(separator: ", ")); Burrow leaves them alone, so those names resolve the way that tool says.",
                       systemImage: "exclamationmark.triangle.fill")
@@ -164,5 +168,70 @@ final class LocalHTTPSWindowController: NSObject, NSWindowDelegate {
         window.center()
         window.delegate = self
         return window
+    }
+}
+
+/// Getting browsers and tools that keep their own certificate lists to
+/// accept Burrow's: Firefox, Node, Bun, Deno, curl, Python.
+private struct OtherToolsSection: View {
+    let ca: LocalCA
+
+    var body: some View {
+        let browsers = FirefoxTrust.installedBrowsers()
+        let lines = ToolTrust.shellLines(root: ca.rootURL, bundle: ca.bundleURL)
+        DisclosureGroup("Other browsers and tools") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Safari, Chrome and anything that uses macOS's certificate settings already work.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !browsers.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(FirefoxTrust.names(browsers)).font(.subheadline.bold())
+                        Label("Reads macOS's certificates only when it starts: quit and reopen it after setting up or removing Local HTTPS, or it keeps warning about the certificate.",
+                              systemImage: "arrow.clockwise")
+                            .font(.caption).fixedSize(horizontal: false, vertical: true)
+                        ForEach(browsers, id: \.self) { browser in
+                            ForEach(browser.profiles, id: \.self) { profile in
+                                firefoxLine(profile, browser: browser.name, single: browsers.count == 1)
+                            }
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Command-line tools").font(.subheadline.bold())
+                    Text("Add these to ~/.zshrc for Node, Bun, Deno, curl and Python:")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(lines.joined(separator: "\n"))
+                        .font(.caption.monospaced()).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(6).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
+                    HStack {
+                        Button("Copy Lines") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(lines.joined(separator: "\n") + "\n", forType: .string)
+                        }
+                        Button("Show Certificate in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([ca.rootURL])
+                        }
+                    }
+                }
+            }
+            .padding(.top, 6)
+        }
+    }
+
+    @ViewBuilder
+    private func firefoxLine(_ profile: FirefoxTrust.Profile, browser: String, single: Bool) -> some View {
+        let name = single ? profile.name : "\(browser): \(profile.name)"
+        switch profile.usesSystemRoots {
+        case false?:
+            Label("\(name) ignores macOS's certificates. In about:config, set \(FirefoxTrust.preference) to true.",
+                  systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange).font(.caption).fixedSize(horizontal: false, vertical: true)
+        case true?, nil:
+            // Unset means the default, which uses macOS's certificates in current versions.
+            Label("\(name): uses macOS's certificates", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green).font(.caption)
+        }
     }
 }

@@ -59,6 +59,8 @@ public final class LocalHTTPS {
     /// Whether "Remove everything" has anything to do: a root, resolver
     /// files of Burrow's, or servers running.
     public private(set) var hasAnythingToRemove = false
+    /// Burrow's certificate authority exists (so other tools can be pointed at it).
+    public private(set) var hasRoot = false
 
     public let ca: LocalCA
     public let state = ProxyState()
@@ -68,6 +70,8 @@ public final class LocalHTTPS {
     private let runner: PrivilegedRunner
     private let trust: TrustHandling
     private let logs: LogStore
+    /// Firefox-based browsers to mention after setup and removal; replaceable in tests.
+    @ObservationIgnored var firefoxBrowsers: () -> [FirefoxTrust.Browser] = { FirefoxTrust.installedBrowsers() }
     private var preferences = Preferences.LocalHTTPS()
     @ObservationIgnored private var listening: (https: Int, http: Int?, dns: Int)?
     @ObservationIgnored private var reconcileTask: Task<Void, Never>?
@@ -145,6 +149,11 @@ public final class LocalHTTPS {
                 let plan = resolver.plan(for: domains)
                 if !plan.write.isEmpty { try resolver.apply(plan, with: runner) }
             }.value
+            // Firefox-based browsers only read macOS's certificates when they start.
+            let browsers = firefoxBrowsers()
+            if !browsers.isEmpty {
+                notice = "Set up. Quit and reopen \(FirefoxTrust.names(browsers)) so \(browsers.count == 1 ? "it trusts" : "they trust") the new certificate; Safari and Chrome already do."
+            }
             logs.add(.info, "Local HTTPS is set up for \(domains.joined(separator: ", "))")
         } catch {
             lastError = Self.describe(error)
@@ -173,7 +182,9 @@ public final class LocalHTTPS {
                 if let root = ca.existingRoot() { try trust.untrust(root) }
                 try ca.removeAll()
             }.value
-            notice = "Removed. Burrow no longer serves your domains, its certificates are deleted and untrusted, and its /etc/resolver files are gone. Your domains stay in the config; Set Up starts over with a new certificate authority."
+            let browsers = firefoxBrowsers()
+            let restart = browsers.isEmpty ? "" : " \(FirefoxTrust.names(browsers)) \(browsers.count == 1 ? "trusts" : "trust") the old certificate until restarted."
+            notice = "Removed. Burrow no longer serves your domains, its certificates are deleted and untrusted, and its /etc/resolver files are gone.\(restart) Your domains stay in the config; Set Up starts over with a new certificate authority."
             logs.add(.info, "Removed Local HTTPS: certificates, trust and resolver files")
         } catch {
             lastError = Self.describe(error)
@@ -220,7 +231,9 @@ public final class LocalHTTPS {
     private func reconcilePass() async {
         conflicts = resolver.plan(for: domains).conflicts
         defer {
-            let removable = ca.existingRoot() != nil || !resolver.removeAllPlan().isEmpty || listening != nil
+            let root = ca.existingRoot() != nil
+            if root != hasRoot { hasRoot = root }
+            let removable = root || !resolver.removeAllPlan().isEmpty || listening != nil
             if removable != hasAnythingToRemove { hasAnythingToRemove = removable }
         }
         guard preferences.enabled, !domains.isEmpty else {

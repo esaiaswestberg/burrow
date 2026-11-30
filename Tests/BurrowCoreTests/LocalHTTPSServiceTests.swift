@@ -51,6 +51,7 @@ final class LocalHTTPSServiceTests {
     }
 
     func update(active: [EntityID] = ["p"]) async {
+        service.firefoxBrowsers = { [FirefoxTrust.Browser(name: "Zen", profiles: [])] }
         service.update(config: config, activeProjects: active, tunnelStates: [:])
         await service.waitUntilIdle()
     }
@@ -72,6 +73,7 @@ final class LocalHTTPSServiceTests {
         await service.waitUntilIdle()
         #expect(service.lastError == nil)
         #expect(service.status == .running)
+        #expect(service.notice?.contains("Quit and reopen Zen so it trusts the new certificate") == true)
         #expect(trust.trustCalls == 1)
         #expect(FileManager.default.fileExists(atPath: directory.appending(path: "resolver/shop.localhost").path))
         #expect(FileManager.default.fileExists(atPath: service.ca.bundleURL.path))
@@ -92,6 +94,7 @@ final class LocalHTTPSServiceTests {
         await service.waitUntilIdle()
         #expect(service.lastError == nil)
         #expect(service.notice?.hasPrefix("Removed.") == true)
+        #expect(service.notice?.contains("Zen trusts the old certificate until restarted") == true)
         #expect(!service.hasAnythingToRemove)
         #expect(service.ca.existingRoot() == nil)
         let left = try FileManager.default.contentsOfDirectory(atPath: directory.appending(path: "resolver").path)
