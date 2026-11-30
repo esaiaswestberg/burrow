@@ -5,10 +5,14 @@
 public struct SSHCommandBuilder: Sendable {
     public var machine: Machine
     public var controlPath: String
+    /// Whether ssh may ask questions (through Burrow's askpass helper). When
+    /// false, BatchMode makes ssh fail instead of prompting.
+    public var interactive: Bool
 
-    public init(machine: Machine, controlPath: String) {
+    public init(machine: Machine, controlPath: String, interactive: Bool = true) {
         self.machine = machine
         self.controlPath = controlPath
+        self.interactive = interactive
     }
 
     /// Local and SOCKS forwards bind here when no `bind` is configured.
@@ -40,10 +44,6 @@ public struct SSHCommandBuilder: Sendable {
     static let fixedOptions: [(String, String)] = [
         ("ControlPersist", "no"),
         ("ExitOnForwardFailure", "yes"),
-        // No prompts yet: agent and unencrypted keys only. The askpass
-        // helper (milestone 6) replaces this for passwords, passphrases,
-        // 2FA and host key confirmation.
-        ("BatchMode", "yes"),
     ]
 
     /// Burrow's defaults; a machine's `options:` (and `keepalive:`) override them.
@@ -67,6 +67,7 @@ public struct SSHCommandBuilder: Sendable {
         }
 
         for (key, value) in Self.fixedOptions { option(key, value) }
+        if !interactive { option("BatchMode", "yes") }
         if let keepalive = machine.keepalive {
             option("ServerAliveInterval", String(keepalive.interval))
             option("ServerAliveCountMax", String(keepalive.countMax))

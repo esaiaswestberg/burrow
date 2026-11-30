@@ -13,9 +13,14 @@ let package = Package(
     ],
     targets: [
         // UI-free logic: models, config, SSH engine, collision detection.
-        .target(name: "BurrowCore", dependencies: ["Yams"]),
+        .target(name: "BurrowCore", dependencies: ["Yams", "AskpassShared"]),
         // The menu bar app. Assembled into Burrow.app by scripts/bundle.sh.
         .executableTarget(name: "Burrow", dependencies: ["BurrowCore"]),
-        .testTarget(name: "BurrowCoreTests", dependencies: ["BurrowCore"]),
+        // Message types shared by the app and the askpass helper (no dependencies).
+        .target(name: "AskpassShared"),
+        // ssh's SSH_ASKPASS program; forwards prompts to the app. Shipped in Contents/MacOS.
+        .executableTarget(name: "burrow-askpass", dependencies: ["AskpassShared"], path: "Sources/BurrowAskpass"),
+        // Depends on the helper so it gets built for the end-to-end auth tests.
+        .testTarget(name: "BurrowCoreTests", dependencies: ["BurrowCore", "burrow-askpass"]),
     ]
 )

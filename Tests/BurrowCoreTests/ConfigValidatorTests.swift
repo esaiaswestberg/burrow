@@ -71,7 +71,7 @@ extension ConfigValidatorTests {
         machine.options = ["batchmode": "no", "ControlPath": "/tmp/x", "Compression": "yes"]
         let issues = ConfigValidator.validate(config(tunnels: [], machines: [machine]))
         #expect(issues.errors.isEmpty)
-        #expect(issues.warnings.map(\.path) == ["machines[0].options.ControlPath", "machines[0].options.batchmode"])
+        #expect(issues.warnings.map(\.path) == ["machines[0].options.ControlPath"])
     }
 
     @Test func localhostBindWarnsForLocalAndDynamicOnly() {

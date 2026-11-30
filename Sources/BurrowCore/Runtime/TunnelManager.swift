@@ -51,6 +51,8 @@ public final class TunnelManager {
 
     @ObservationIgnored private let configProvider: @MainActor () -> BurrowConfig
     @ObservationIgnored private let directory: ControlDirectory
+    /// Answers ssh's login prompts; nil runs ssh in BatchMode (agent keys only).
+    @ObservationIgnored public let auth: AuthCoordinator?
     @ObservationIgnored private var masters: [EntityID: ControlMaster] = [:]
     /// Forwards currently set up on a master, with the tunnels relying on each.
     @ObservationIgnored private var forwards: [ForwardKey: Set<EntityID>] = [:]
@@ -70,10 +72,12 @@ public final class TunnelManager {
     public init(
         logs: LogStore = LogStore(),
         directory: ControlDirectory = .default,
+        auth: AuthCoordinator? = nil,
         config: @escaping @MainActor () -> BurrowConfig
     ) {
         self.logs = logs
         self.directory = directory
+        self.auth = auth
         self.configProvider = config
         let sshPath = config().preferences.sshPath
         cleanupTask = Task { await Self.cleanUpStaleMasters(in: directory, sshPath: sshPath) }
@@ -230,7 +234,7 @@ public final class TunnelManager {
         } else {
             for (_, tunnels) in pending { for tunnel in tunnels { tunnelStates[tunnel.id] = .starting } }
             machineStates[machineID] = .connecting
-            let fresh = ControlMaster(machine: machine, sshPath: sshPath, directory: directory, logs: logs)
+            let fresh = ControlMaster(machine: machine, sshPath: sshPath, directory: directory, logs: logs, auth: auth)
             fresh.onUnexpectedExit = { [weak self, weak fresh] reason in
                 guard let self, let fresh else { return }
                 self.masterDied(fresh, reason: reason)
@@ -381,7 +385,8 @@ public final class TunnelManager {
     /// Exits masters left behind by a crashed run, so their ports are freed.
     static func cleanUpStaleMasters(in directory: ControlDirectory, sshPath: String) async {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        for name in names {
+        // Control sockets are named by 16 hex digits; skip anything else (e.g. the askpass socket).
+        for name in names where name.count == 16 && name.allSatisfy(\.isHexDigit) {
             await ControlMaster.exitStaleMaster(at: "\(directory.path)/\(name)", sshPath: sshPath)
         }
     }

@@ -11,13 +11,13 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     func show() {
         let window = self.window ?? makeWindow()
         self.window = window
-        apply(DockPolicy.policy(visibleWindowCount: 1))
+        WindowPresence.shared.opened(window)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
 
     func windowWillClose(_ notification: Notification) {
-        apply(DockPolicy.policy(visibleWindowCount: 0))
+        if let window { WindowPresence.shared.closed(window) }
     }
 
     private func makeWindow() -> NSWindow {
@@ -40,12 +40,5 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         window.setFrameAutosaveName("MainWindow")
         window.delegate = self
         return window
-    }
-
-    private func apply(_ policy: DockPolicy) {
-        let target: NSApplication.ActivationPolicy = policy == .regular ? .regular : .accessory
-        if NSApp.activationPolicy() != target {
-            NSApp.setActivationPolicy(target)
-        }
     }
 }

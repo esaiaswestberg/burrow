@@ -147,13 +147,19 @@ ssh -M -N -S <ctlpath> \
 - The effective settings for display and validation come from `ssh -G <alias>`. That output is authoritative and needs no custom config parser.
 
 ### 4.3 Auth via askpass
-- `BurrowAskpass` is a small helper binary embedded in the app bundle. It is set as `SSH_ASKPASS` with `SSH_ASKPASS_REQUIRE=force` and `DISPLAY` unset or dummy.
-- The helper forwards each prompt to the main app over a Unix socket / XPC. The app classifies it:
-  - **Passphrase / password** → check Keychain first, otherwise show a SwiftUI prompt with a "Save to Keychain" checkbox.
-  - **Host key** ("Are you sure you want to continue connecting…", with fingerprint) → trust dialog showing the fingerprint and accept / reject.
-  - **Keyboard-interactive / 2FA** (OTP, Duo) → generic prompt, never saved.
-- If a saved secret is rejected, the stale Keychain entry is cleared and the user is notified ("auth failure").
-- Agent auth (ssh-agent, 1Password, Secretive) works unchanged because `SSH_AUTH_SOCK` is inherited. Note that GUI apps may need `SSH_AUTH_SOCK` resolved from `launchctl getenv` or the user's shell.
+- `burrow-askpass` is a small helper (116 KB, depends only on `AskpassShared`) in `Contents/MacOS`. Every master runs with `SSH_ASKPASS=<helper>`, `SSH_ASKPASS_REQUIRE=force`, plus `BURROW_ASKPASS_SOCKET` and a per-connection `BURROW_ASKPASS_TOKEN`.
+- The helper sends `{token, prompt, promptType}` as one JSON line to the app's Unix socket (`/tmp/burrow-$UID/askpass`, mode 0600 in a 0700 directory, peer uid checked). It prints the answer, or exits 1 for cancel. Unknown tokens get no answer.
+- `SSHPrompt.classify` recognizes OpenSSH 10.x prompt text. `SSH_ASKPASS_PROMPT` is unset for questions, `confirm` for yes/no and `none` for messages:
+  - **Host key**: "The authenticity of host '…' can't be established. ED25519 key fingerprint is: SHA256:…" → a trust dialog with the fingerprint. Trusting answers "yes" and ssh records the key in known_hosts. Changed host keys aren't prompted; ssh refuses and Burrow explains how to fix it.
+  - **Passphrase**: "Enter passphrase for key '…'" (ssh cuts long paths short, so the dialog shows the configured `identityFile`).
+  - **Password**: "user@host's password:" or "(user@host) Password:".
+  - **Anything else** is keyboard-interactive (2FA codes): shown as-is, never saved, visible text unless it looks like a password.
+- **Keychain** (`KeychainStore`, one password and one passphrase per machine, service = bundle id): the first ask in a connection is answered from Keychain without UI. If ssh asks again, the saved secret was wrong: it's deleted and you're asked. Secrets you choose to save are written only after the connection succeeds, so a typo is never stored.
+- Failure reasons come from the prompts: "Login cancelled", "Host key not trusted", or ssh's error plus a note that a wrong saved secret was removed.
+- Masters no longer run with `BatchMode=yes` (only without a prompt handler). The connect timeout is 3 minutes to leave time for typing; sshd's LoginGraceTime usually ends it sooner.
+- Prompts are queued and shown one at a time in AppKit panels (SwiftUI's focus handling needs macros the Command Line Tools lack). The Dock icon shows while one is open.
+- **Apple's `UseKeychain`:** with `UseKeychain yes` in ~/.ssh/config, Apple's ssh stores and supplies key passphrases itself, so Burrow isn't asked. That's fine, and it means the passphrase dialog mostly appears for users without it.
+- **Dev caveat:** each ad-hoc-signed build counts as a new app for legacy Keychain access control lists, so macOS may ask "Burrow wants to use your keychain" after rebuilding. Developer ID releases keep a stable identity.
 
 ### 4.4 Connection test
 - The "Test connection" button runs `ssh -o BatchMode=no … <host> exit` through the same askpass path and reports success, auth error, host key issue, or a network error, with the ssh stderr attached.

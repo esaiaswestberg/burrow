@@ -47,7 +47,12 @@ machines:
     #   agent              ssh-agent or unencrypted keys (default)
     #   keyWithPassphrase  ask for the key's passphrase, optionally save it in Keychain
     #   password           ask for the password, optionally save it in Keychain
-    # 2FA / one-time-code prompts are always shown, whatever you pick.
+    # 2FA / one-time-code prompts are always shown, whatever you pick, and a
+    # first connection asks you to check the server's host key fingerprint.
+    # Secrets are saved in Keychain only after the login works; a saved one
+    # that stops working is removed and you're asked again.
+    # If ~/.ssh/config has `UseKeychain yes` (Apple's ssh), ssh itself
+    # remembers key passphrases and Burrow won't need to ask.
     auth: keyWithPassphrase
     # Extra `ssh -o Key=Value` options. They override Burrow's defaults
     # (ServerAliveInterval, ServerAliveCountMax, ConnectTimeout=15) and

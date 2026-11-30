@@ -38,7 +38,7 @@ public struct ControlDirectory: Sendable {
     }
 
     /// Creates the directory with owner-only permissions.
-    func prepare() throws {
+    public func prepare() throws {
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
         if fm.fileExists(atPath: path, isDirectory: &isDirectory) {
@@ -67,17 +67,22 @@ final class ControlMaster {
     var onUnexpectedExit: ((String) -> Void)?
 
     private let logs: LogStore
+    private let auth: AuthCoordinator?
     private var process: Process?
     private var stopping = false
     private var stderrBuffer = ""
     /// Recent stderr lines, used to explain failures.
     private(set) var recentErrors: [String] = []
 
-    init(machine: Machine, sshPath: String, directory: ControlDirectory, logs: LogStore) {
+    /// - Parameter auth: answers ssh's prompts. Without it ssh runs in
+    ///   BatchMode and fails instead of asking.
+    init(machine: Machine, sshPath: String, directory: ControlDirectory, logs: LogStore, auth: AuthCoordinator?) {
         self.machine = machine
         self.sshPath = sshPath
-        self.builder = SSHCommandBuilder(machine: machine, controlPath: directory.socketPath(for: machine.id))
+        self.builder = SSHCommandBuilder(machine: machine, controlPath: directory.socketPath(for: machine.id),
+                                         interactive: auth != nil)
         self.logs = logs
+        self.auth = auth
     }
 
     var isRunning: Bool { process?.isRunning == true }
@@ -86,7 +91,10 @@ final class ControlMaster {
     var pid: Int32? { isRunning ? process?.processIdentifier : nil }
 
     /// Starts the master and returns once it accepts control commands.
-    func start(directory: ControlDirectory, timeout: Duration = .seconds(45)) async throws(SSHError) {
+    ///
+    /// The timeout leaves room for typing a password or a 2FA code; sshd's
+    /// own LoginGraceTime (2 minutes by default) usually ends it sooner.
+    func start(directory: ControlDirectory, timeout: Duration = .seconds(180)) async throws(SSHError) {
         do {
             try directory.prepare()
         } catch {
@@ -100,6 +108,10 @@ final class ControlMaster {
         process.arguments = builder.masterArguments()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
+        let session = auth?.begin(machine)
+        if let session {
+            process.environment = ProcessInfo.processInfo.environment.merging(session.environment) { _, new in new }
+        }
         let stderr = Pipe()
         process.standardError = stderr
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -119,6 +131,7 @@ final class ControlMaster {
         do {
             try process.run()
         } catch {
+            if let session { auth?.finish(token: session.token, succeeded: false) }
             throw .launchFailed(error.localizedDescription)
         }
         self.process = process
@@ -128,14 +141,17 @@ final class ControlMaster {
             if !process.isRunning {
                 // Give the stderr handler a moment to deliver the final lines.
                 try? await Task.sleep(for: .milliseconds(100))
-                throw .connectFailed(failureReason(fallback: "ssh exited with status \(process.terminationStatus)"))
+                let outcome = session.map { auth?.finish(token: $0.token, succeeded: false) } ?? nil
+                throw .connectFailed(explain(outcome, fallback: "ssh exited with status \(process.terminationStatus)"))
             }
             if await control(.check).status == 0 {
+                if let session { auth?.finish(token: session.token, succeeded: true) }
                 logs.add(.info, "Connected", machine: machine.id)
                 return
             }
             try? await Task.sleep(for: .milliseconds(200))
         }
+        if let session { auth?.finish(token: session.token, succeeded: false) }
         await stop()
         throw .connectFailed("Timed out connecting to \(builder.destination)")
     }
@@ -216,6 +232,19 @@ final class ControlMaster {
         onUnexpectedExit?(reason)
     }
 
+    /// Why a connection attempt failed, preferring what happened in the prompts.
+    private func explain(_ outcome: AuthCoordinator.Outcome?, fallback: String) -> String {
+        if let outcome {
+            if outcome.cancelled { return "Login cancelled" }
+            if outcome.hostKeyRejected { return "Host key not trusted" }
+        }
+        let reason = failureReason(fallback: fallback)
+        if outcome?.savedSecretRejected == true {
+            return "\(reason) (the saved password or passphrase was wrong and has been removed from Keychain)"
+        }
+        return reason
+    }
+
     private func failureReason(fallback: String) -> String {
         let meaningful = recentErrors.last { !$0.hasPrefix("Warning: Permanently added") }
         return meaningful.map(Self.humanize) ?? fallback
@@ -235,10 +264,13 @@ final class ControlMaster {
             return "\(address) is already in use"
         }
         if line.contains("Permission denied (") {
-            return "Authentication failed. Burrow can only use ssh-agent or unencrypted keys for now (\(line))"
+            return "Authentication failed (\(line))"
+        }
+        if line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") || line.contains("Host key for") && line.contains("has changed") {
+            return "The host key changed since the last connection. This can mean an attack; if the server was reinstalled, remove the old key with ssh-keygen -R <host>"
         }
         if line.contains("Host key verification failed") {
-            return "Host key not trusted yet. Connect once with ssh in Terminal to accept it (\(line))"
+            return "Host key verification failed. If the server's key changed on purpose, remove the old key with ssh-keygen -R <host>"
         }
         return line
     }

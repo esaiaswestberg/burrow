@@ -1,0 +1,163 @@
+import Foundation
+import Testing
+@testable import BurrowCore
+
+/// Answers prompts from a script and records what was asked.
+@MainActor
+final class ScriptedPresenter: PromptPresenter {
+    var replies: [PromptReply]
+    private(set) var requests: [PromptRequest] = []
+
+    init(_ replies: [PromptReply]) {
+        self.replies = replies
+    }
+
+    func present(_ request: PromptRequest) async -> PromptReply {
+        requests.append(request)
+        return replies.isEmpty ? .cancel : replies.removeFirst()
+    }
+
+    var kinds: [String] {
+        requests.map {
+            switch $0.prompt {
+            case .hostKey: "hostKey"
+            case .passphrase: $0.isRetry ? "passphrase(retry)" : "passphrase"
+            case .password: "password"
+            default: "other"
+            }
+        }
+    }
+}
+
+/// The full login path: real ssh, the real burrow-askpass helper, the socket
+/// server and Keychain, against a throwaway sshd with a passphrase-protected key.
+@MainActor
+@Suite(.serialized, .enabled(if: TestSSHServer.isAvailable, "needs /usr/sbin/sshd"))
+final class AuthIntegrationTests {
+    let server: TestSSHServer
+    let directory: ControlDirectory
+    let keychain = KeychainStore(service: "io.github.esaiaswestberg.burrow.tests.\(UUID().uuidString)")
+    let knownHosts: URL
+    let auth: AuthCoordinator
+    var config = BurrowConfig()
+
+    /// burrow-askpass is built next to the test bundle.
+    static var helperPath: String {
+        let products = Bundle(for: ScriptedPresenter.self).bundleURL.deletingLastPathComponent()
+        return products.appending(path: "burrow-askpass").path
+    }
+
+    init() throws {
+        server = try TestSSHServer()
+        directory = ControlDirectory(path: "/tmp/bwa-\(UUID().uuidString.prefix(6))")
+        try directory.prepare()
+        knownHosts = server.directory.appending(path: "fresh_known_hosts")
+        auth = try AuthCoordinator(helperPath: Self.helperPath, socketPath: "\(directory.path)/askpass",
+                                   keychain: keychain, logs: LogStore())
+    }
+
+    deinit {
+        keychain.deleteAll(for: "test")
+        try? FileManager.default.removeItem(atPath: directory.path)
+    }
+
+    /// Activates one project with one tunnel through the passphrase machine.
+    func connect(_ presenter: ScriptedPresenter) async throws -> (TunnelManager, Int) {
+        auth.presenter = presenter
+        let port = try freePort()
+        config = BurrowConfig(
+            machines: [server.encryptedMachine(knownHosts: knownHosts)],
+            projects: [Project(id: "p", name: "P", tunnels: [
+                Tunnel(id: "t", name: "t", machineID: "test",
+                       kind: .local(bind: nil, port: port, target: .init(host: "127.0.0.1", port: server.port))),
+            ])]
+        )
+        let manager = TunnelManager(directory: directory, auth: auth) { [unowned self] in self.config }
+        manager.setActive("p", true)
+        await manager.waitUntilIdle()
+        return (manager, port)
+    }
+
+    @Test func helperIsBuilt() {
+        #expect(FileManager.default.isExecutableFile(atPath: Self.helperPath), "\(Self.helperPath)")
+    }
+
+    @Test func asksAboutHostKeyAndPassphraseThenRemembers() async throws {
+        let presenter = ScriptedPresenter([.init(answer: "yes"), .init(answer: TestSSHServer.passphrase, save: true)])
+        let (manager, port) = try await connect(presenter)
+
+        #expect(manager.machineStates["test"] == .connected)
+        #expect(manager.tunnelStates["t"] == .up)
+        #expect(presenter.kinds == ["hostKey", "passphrase"])
+        guard case .hostKey(let question) = presenter.requests.first?.prompt else { return }
+        #expect(question.host == "[127.0.0.1]:\(server.port)")
+        #expect(question.fingerprint.hasPrefix("SHA256:"))
+        #expect(presenter.requests[1].canSave)
+        #expect(try readBanner(port: port).hasPrefix("SSH-2.0-"))
+        // Saved only after the connection worked.
+        #expect(keychain.read("test", .passphrase) == TestSSHServer.passphrase)
+
+        // Reconnecting asks nothing: the host is known and the passphrase is saved.
+        await manager.shutdown()
+        let again = ScriptedPresenter([])
+        let (second, _) = try await connect(again)
+        #expect(second.tunnelStates["t"] == .up)
+        #expect(again.requests.isEmpty)
+        await second.shutdown()
+    }
+
+    @Test func wrongPassphraseIsAskedAgain() async throws {
+        let presenter = ScriptedPresenter([
+            .init(answer: "yes"), .init(answer: "wrong", save: true), .init(answer: TestSSHServer.passphrase, save: true),
+        ])
+        let (manager, _) = try await connect(presenter)
+        #expect(manager.tunnelStates["t"] == .up)
+        #expect(presenter.kinds == ["hostKey", "passphrase", "passphrase(retry)"])
+        // The answer that worked is the one saved.
+        #expect(keychain.read("test", .passphrase) == TestSSHServer.passphrase)
+        await manager.shutdown()
+    }
+
+    @Test func staleSavedPassphraseIsReplaced() async throws {
+        try keychain.save("outdated", for: "test", .passphrase, label: "test")
+        let presenter = ScriptedPresenter([.init(answer: "yes"), .init(answer: TestSSHServer.passphrase, save: true)])
+        let (manager, _) = try await connect(presenter)
+
+        #expect(manager.tunnelStates["t"] == .up)
+        // The saved one was tried silently first; ssh asking again is the retry.
+        #expect(presenter.kinds == ["hostKey", "passphrase(retry)"])
+        #expect(keychain.read("test", .passphrase) == TestSSHServer.passphrase)
+        await manager.shutdown()
+    }
+
+    @Test func notSavingLeavesKeychainEmpty() async throws {
+        let presenter = ScriptedPresenter([.init(answer: "yes"), .init(answer: TestSSHServer.passphrase, save: false)])
+        let (manager, _) = try await connect(presenter)
+        #expect(manager.tunnelStates["t"] == .up)
+        #expect(keychain.read("test", .passphrase) == nil)
+        await manager.shutdown()
+    }
+
+    @Test func cancellingTheLoginFailsCleanly() async throws {
+        let presenter = ScriptedPresenter([.init(answer: "yes"), .cancel])
+        let (manager, _) = try await connect(presenter)
+        #expect(manager.machineStates["test"] == .failed("Login cancelled"))
+        #expect(manager.tunnelStates["t"] == .failed("Couldn't connect: Login cancelled"))
+        #expect(keychain.read("test", .passphrase) == nil)
+    }
+
+    @Test func rejectingTheHostKeyFailsCleanly() async throws {
+        let presenter = ScriptedPresenter([.cancel])
+        let (manager, _) = try await connect(presenter)
+        #expect(manager.machineStates["test"] == .failed("Host key not trusted"))
+        #expect(presenter.kinds == ["hostKey"])
+        // Nothing was added to known_hosts.
+        let known = (try? String(contentsOf: knownHosts, encoding: .utf8)) ?? ""
+        #expect(!known.contains("\(server.port)"))
+    }
+
+    @Test func forgedTokenGetsNoAnswer() async {
+        let response = await auth.handle(.init(token: "not-a-real-token", prompt: "x's password: ", promptType: nil))
+        #expect(response.answer == nil)
+    }
+}

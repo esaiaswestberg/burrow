@@ -12,6 +12,9 @@ final class TestSSHServer {
     let directory: URL
     let port: Int
     let clientKey: URL
+    /// A second authorized key, protected by ``passphrase``.
+    let encryptedKey: URL
+    static let passphrase = "sekret"
     private let process = Process()
 
     init() throws {
@@ -20,12 +23,16 @@ final class TestSSHServer {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         port = try freePort()
         clientKey = directory.appending(path: "client_key")
+        encryptedKey = directory.appending(path: "encrypted_key")
 
         let hostKey = directory.appending(path: "host_key")
         try Self.keygen(hostKey)
         try Self.keygen(clientKey)
-        try FileManager.default.copyItem(at: clientKey.appendingPathExtension("pub"),
-                                         to: directory.appending(path: "authorized_keys"))
+        try Self.keygen(encryptedKey, passphrase: Self.passphrase)
+        let authorized = try [clientKey, encryptedKey]
+            .map { try String(contentsOf: $0.appendingPathExtension("pub"), encoding: .utf8) }
+            .joined()
+        try authorized.write(to: directory.appending(path: "authorized_keys"), atomically: true, encoding: .utf8)
         let config = """
             Port \(port)
             ListenAddress 127.0.0.1
@@ -91,10 +98,26 @@ final class TestSSHServer {
         )
     }
 
-    private static func keygen(_ url: URL) throws {
+    /// A machine that logs in with the passphrase-protected key and, unless
+    /// `knownHosts` already lists the server, has to ask about its host key.
+    func encryptedMachine(id: EntityID = "test", knownHosts: URL) -> Machine {
+        Machine(
+            id: id, name: "Test sshd",
+            source: .manual(.init(hostname: "127.0.0.1", port: port, identityFile: encryptedKey.path)),
+            auth: .keyWithPassphrase,
+            options: [
+                "UserKnownHostsFile": knownHosts.path,
+                "StrictHostKeyChecking": "ask",
+                "IdentitiesOnly": "yes",
+                "IdentityAgent": "none",
+            ]
+        )
+    }
+
+    private static func keygen(_ url: URL, passphrase: String = "") throws {
         let keygen = Process()
         keygen.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-        keygen.arguments = ["-q", "-t", "ed25519", "-N", "", "-f", url.path]
+        keygen.arguments = ["-q", "-t", "ed25519", "-N", passphrase, "-f", url.path]
         try keygen.run()
         keygen.waitUntilExit()
         guard keygen.terminationStatus == 0 else { throw TestError("ssh-keygen failed") }

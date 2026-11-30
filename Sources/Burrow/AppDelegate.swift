@@ -4,7 +4,9 @@ import BurrowCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let configStore = ConfigStore()
-    private lazy var tunnelManager = TunnelManager { [configStore] in configStore.config }
+    private let logs = LogStore()
+    private let prompts = PromptWindowController()
+    private lazy var tunnelManager = TunnelManager(logs: logs, auth: makeAuth()) { [configStore] in configStore.config }
     private let windowController = MainWindowController()
     private var statusItemController: StatusItemController?
 
@@ -29,6 +31,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpen: { [weak self] in self?.windowController.show() },
             onQuit: { NSApp.terminate(nil) }
         )
+    }
+
+    /// Answers ssh's login prompts through dialogs. Without the bundled
+    /// helper, ssh runs in BatchMode and only agent keys work.
+    private func makeAuth() -> AuthCoordinator? {
+        guard let helper = AuthCoordinator.bundledHelperPath() else {
+            logs.add(.error, "burrow-askpass is missing from the app bundle; password and passphrase prompts are off")
+            return nil
+        }
+        do {
+            let directory = ControlDirectory.default
+            try directory.prepare()
+            let auth = try AuthCoordinator(helperPath: helper, socketPath: "\(directory.path)/askpass", logs: logs)
+            auth.presenter = prompts
+            return auth
+        } catch {
+            logs.add(.error, "Couldn't start the prompt handler: \(error)")
+            return nil
+        }
     }
 
     /// Close every tunnel before quitting, so no ssh processes are left behind.

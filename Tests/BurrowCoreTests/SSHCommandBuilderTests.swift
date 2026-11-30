@@ -10,7 +10,6 @@ import Testing
             "-M", "-N", "-S", ctl,
             "-o", "ControlPersist=no",
             "-o", "ExitOnForwardFailure=yes",
-            "-o", "BatchMode=yes",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=3",
             "-o", "ConnectTimeout=15",
@@ -30,7 +29,6 @@ import Testing
             "-M", "-N", "-S", ctl,
             "-o", "ControlPersist=no",
             "-o", "ExitOnForwardFailure=yes",
-            "-o", "BatchMode=yes",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=4",
             "-o", "AddressFamily=inet",
@@ -51,8 +49,15 @@ import Testing
         #expect(options["connecttimeout"] == ["5"])
         #expect(options["serveraliveinterval"] == ["60"])
         #expect(options["serveralivecountmax"] == ["3"])
-        #expect(options["batchmode"] == ["yes"])
+        // BatchMode is the user's choice now that Burrow can answer prompts.
+        #expect(options["batchmode"] == ["no"])
         #expect(options["controlpersist"] == ["no"])
+    }
+
+    @Test func nonInteractiveForcesBatchMode() {
+        let machine = Machine(id: "m", name: "M", source: .sshConfigAlias("box"), options: ["BatchMode": "no"])
+        let args = SSHCommandBuilder(machine: machine, controlPath: ctl, interactive: false).masterArguments()
+        #expect(optionValues(args)["batchmode"] == ["yes"])
     }
 
     @Test func keepaliveFieldBeatsOptions() {

@@ -29,6 +29,7 @@ public enum ConfigValidator {
     static let validPorts = 1...65535
     static let wildcardBinds: Set<String> = ["0.0.0.0", "*", "::", "[::]", ""]
     /// ssh options Burrow sets itself; values in `options:` are ignored.
+    /// (BatchMode is allowed: setting it to yes turns off Burrow's prompts.)
     static let managedOptions: Set<String> = Set(
         (SSHCommandBuilder.fixedOptions.map(\.0) + ["ControlMaster", "ControlPath"]).map { $0.lowercased() })
 
