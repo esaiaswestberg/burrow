@@ -84,3 +84,17 @@ extension ConfigValidatorTests {
         #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[0].local.bind", "projects[0].tunnels[1].dynamic.bind"])
     }
 }
+
+extension ConfigValidatorTests {
+    @Test func collidingTunnelsInOneProjectWarn() {
+        let issues = ConfigValidator.validate(config(tunnels: [
+            local("a", port: 5432, targetPort: 1),
+            local("b", port: 6000),
+            local("c", port: 5432, targetPort: 2),
+            local("d", port: 5432, targetPort: 1),  // identical to "a": shares, no warning
+        ]))
+        #expect(issues.errors.isEmpty)
+        #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[2]"])
+        #expect(issues.warnings[0].message == "127.0.0.1:5432 is also used by T (tunnels[0]); only the first will start")
+    }
+}

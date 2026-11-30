@@ -91,6 +91,14 @@ public enum ConfigValidator {
                 error("\(projectPath).name", "must not be empty")
             }
 
+            // Only one of two colliding tunnels can be up; activation keeps the first.
+            for (i, j) in CollisionEngine.collisions(within: project) {
+                let first = project.tunnels[i]
+                let endpoint = CollisionEngine.endpoint(of: project.tunnels[j])
+                warning("\(projectPath).tunnels[\(j)]",
+                        "\(endpoint) is also used by \(first.name) (tunnels[\(i)]); only the first will start")
+            }
+
             for (t, tunnel) in project.tunnels.enumerated() {
                 let path = "\(projectPath).tunnels[\(t)]"
                 if let first = tunnelIDs[tunnel.id] {
@@ -127,7 +135,7 @@ public enum ConfigValidator {
                     // ssh binds both 127.0.0.1 and ::1 and succeeds if either works,
                     // so a busy 127.0.0.1 would go unnoticed.
                     warning("\(path).\(kindKey).bind",
-                            "localhost means both 127.0.0.1 and ::1, and a port busy on one goes unnoticed; use 127.0.0.1 or leave bind out")
+                            "localhost binds 127.0.0.1 and ::1, which can hide a busy port; use 127.0.0.1")
                 }
             }
         }

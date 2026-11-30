@@ -12,7 +12,18 @@ public enum MachineState: Hashable, Sendable {
 public enum TunnelState: Hashable, Sendable {
     case starting
     case up
+    /// Not started because its port is taken: by another active tunnel,
+    /// another program, or (for `-R`) something on the machine.
+    case conflict(String)
+    /// Tried and failed for another reason (connection, auth, ssh error).
     case failed(String)
+
+    public var isProblem: Bool {
+        switch self {
+        case .conflict, .failed: true
+        case .starting, .up: false
+        }
+    }
 }
 
 /// Summary of a project for the menu.
@@ -21,8 +32,8 @@ public enum ProjectStatus: Hashable, Sendable {
     case starting
     /// All enabled tunnels are up.
     case up
-    /// Active, but some tunnels failed.
-    case degraded(failed: Int, of: Int)
+    /// Active, but some tunnels are in conflict or failed.
+    case degraded(failed: Int, conflicts: Int, of: Int)
 }
 
 /// Turns "these projects are active" into running ssh forwards.
@@ -46,6 +57,9 @@ public final class TunnelManager {
     @ObservationIgnored private var reconcileTask: Task<Void, Never>?
     @ObservationIgnored private var needsAnotherPass = false
     @ObservationIgnored private var cleanupTask: Task<Void, Never>?
+    /// Active projects, earliest first. When two tunnels want the same port,
+    /// the one that's already up, or else the earlier project's, keeps it.
+    @ObservationIgnored private var activationOrder: [EntityID] = []
 
     /// One forward on one machine's connection.
     private struct ForwardKey: Hashable {
@@ -73,9 +87,10 @@ public final class TunnelManager {
 
     public func setActive(_ projectID: EntityID, _ active: Bool) {
         if active {
-            activeProjectIDs.insert(projectID)
+            if activeProjectIDs.insert(projectID).inserted { activationOrder.append(projectID) }
         } else {
             activeProjectIDs.remove(projectID)
+            activationOrder.removeAll { $0 == projectID }
         }
         requestReconcile()
     }
@@ -92,6 +107,7 @@ public final class TunnelManager {
     /// Deactivates everything and closes every connection.
     public func shutdown() async {
         activeProjectIDs.removeAll()
+        activationOrder.removeAll()
         requestReconcile()
         await waitUntilIdle()
     }
@@ -113,7 +129,8 @@ public final class TunnelManager {
         guard isActive(project.id) else { return .inactive }
         let states = project.tunnels.filter(\.enabled).map { tunnelStates[$0.id] }
         let failed = states.filter { if case .failed = $0 { true } else { false } }.count
-        if failed > 0 { return .degraded(failed: failed, of: states.count) }
+        let conflicts = states.filter { if case .conflict = $0 { true } else { false } }.count
+        if failed + conflicts > 0 { return .degraded(failed: failed, conflicts: conflicts, of: states.count) }
         if states.contains(where: { $0 != .up }) { return .starting }
         return .up
     }
@@ -139,6 +156,7 @@ public final class TunnelManager {
         let config = configProvider()
         // Projects deleted from the config can't stay active.
         activeProjectIDs = activeProjectIDs.filter { config.project($0) != nil }
+        activationOrder = activationOrder.filter(activeProjectIDs.contains)
 
         // What should be running: each enabled tunnel of each active project,
         // grouped by the forward it needs. Identical tunnels in two projects
@@ -190,7 +208,7 @@ public final class TunnelManager {
 
         // Connect and add missing forwards. Machines are brought up in
         // parallel so a slow or unreachable host doesn't hold up the others.
-        let missing = desired.filter { forwards[$0.key] == nil }
+        let missing = await withoutCollisions(desired.filter { forwards[$0.key] == nil }, config: config)
         let byMachine = Dictionary(grouping: missing, by: \.key.machineID)
         let sshPath = config.preferences.sshPath
         let connections = byMachine.compactMap { machineID, entries -> Task<Void, Never>? in
@@ -241,9 +259,96 @@ public final class TunnelManager {
                 for tunnel in tunnels { tunnelStates[tunnel.id] = .up }
                 logs.add(.info, "Opened \(names): \(describe(key.kind))", machine: machineID)
             } catch {
-                for tunnel in tunnels { tunnelStates[tunnel.id] = .failed(error.description) }
-                logs.add(.error, "\(names) failed: \(error.description)", machine: machineID)
+                let problem = await forwardProblem(error, kind: key.kind, machine: machine)
+                for tunnel in tunnels { tunnelStates[tunnel.id] = problem }
+                logs.add(problem == .failed(error.description) ? .error : .warning,
+                         "\(names) didn't start: \(error.description)", machine: machineID)
             }
+        }
+    }
+
+    // MARK: Collisions
+
+    /// Drops forwards that can't start because their port is taken, marking
+    /// their tunnels `.conflict`; the rest go ahead ("start the rest, warn").
+    ///
+    /// Checked in order: tunnels already up, then earlier-activated projects
+    /// (and earlier tunnels within a project), then other programs' listening
+    /// sockets, then a test bind for ports held by processes we can't inspect.
+    private func withoutCollisions(_ candidates: [ForwardKey: [Tunnel]], config: BurrowConfig) async -> [ForwardKey: [Tunnel]] {
+        guard !candidates.isEmpty else { return [:] }
+
+        var location: [EntityID: (project: Project, index: Int)] = [:]
+        for project in config.projects {
+            for (index, tunnel) in project.tunnels.enumerated() { location[tunnel.id] = (project, index) }
+        }
+        /// Earlier-activated project first, then position within the project.
+        func rank(_ tunnel: Tunnel) -> Int {
+            guard let place = location[tunnel.id],
+                  let order = activationOrder.firstIndex(of: place.project.id) else { return .max }
+            return order * 100_000 + place.index
+        }
+        func label(_ tunnel: Tunnel) -> String {
+            guard let project = location[tunnel.id]?.project else { return tunnel.name }
+            return "\(tunnel.name) in \(project.name)"
+        }
+
+        // Ports held by forwards that are already up.
+        var claimed: [(endpoint: Endpoint, tunnel: Tunnel)] = forwards.compactMap { key, users in
+            guard let id = users.min(), let tunnel = location[id].map({ $0.project.tunnels[$0.index] }) else { return nil }
+            return (CollisionEngine.endpoint(of: Tunnel(id: tunnel.id, name: tunnel.name, machineID: key.machineID, kind: key.kind)), tunnel)
+        }
+
+        let ordered = candidates.sorted { lhs, rhs in
+            let l = lhs.value.map(rank).min()!, r = rhs.value.map(rank).min()!
+            return l != r ? l < r : lhs.value[0].id < rhs.value[0].id
+        }
+        let needsScan = ordered.contains { CollisionEngine.endpoint(of: $0.value[0]).side == .local }
+        let listeners = needsScan ? await Task.detached { PortScanner.listeners() }.value : []
+        let ourPIDs = Set(masters.values.compactMap(\.pid))
+
+        var clear: [ForwardKey: [Tunnel]] = [:]
+        for (key, tunnels) in ordered {
+            let endpoint = CollisionEngine.endpoint(of: tunnels[0])
+            var reason: String?
+            if let other = claimed.first(where: { CollisionEngine.overlaps($0.endpoint, endpoint) }) {
+                reason = "\(endpoint) is already used by \(label(other.tunnel))"
+            } else if endpoint.side == .local {
+                if let owner = PortScanner.owners(of: endpoint, in: listeners, excluding: ourPIDs).first {
+                    reason = "\(endpoint) is in use by \(owner)"
+                } else if !PortScanner.canBind(endpoint) {
+                    reason = "\(endpoint) is in use by another process"
+                }
+            }
+            if let reason {
+                for tunnel in tunnels { tunnelStates[tunnel.id] = .conflict(reason) }
+                logs.add(.warning, "Skipped \(tunnels.map(\.name).joined(separator: ", ")): \(reason)", machine: key.machineID)
+            } else {
+                claimed.append((endpoint, tunnels[0]))
+                clear[key] = tunnels
+            }
+        }
+        return clear
+    }
+
+    /// Classifies a failed forward: a taken port is a conflict (naming the
+    /// owner when it's a local process); anything else is a failure.
+    private func forwardProblem(_ error: SSHError, kind: Tunnel.Kind, machine: Machine) async -> TunnelState {
+        let message = error.description
+        switch kind {
+        case .local, .dynamic:
+            guard message.contains("already in use") else { return .failed(message) }
+            // Taken between our check and ssh's bind; find out by whom.
+            let endpoint = CollisionEngine.endpoint(of: Tunnel(name: "", machineID: machine.id, kind: kind))
+            let listeners = await Task.detached { PortScanner.listeners() }.value
+            let ourPIDs = Set(masters.values.compactMap(\.pid))
+            if let owner = PortScanner.owners(of: endpoint, in: listeners, excluding: ourPIDs).first {
+                return .conflict("\(endpoint) is in use by \(owner)")
+            }
+            return .conflict(message)
+        case .remote(_, let port, _):
+            if message.contains("prohibited") { return .failed(message) }
+            return .conflict("Port \(port) on \(machine.name) is already in use, or remote forwarding isn't allowed there")
         }
     }
 

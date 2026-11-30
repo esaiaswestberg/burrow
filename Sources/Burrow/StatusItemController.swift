@@ -30,14 +30,66 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     // MARK: Icon
 
-    /// Outline when idle, filled while any project is active.
-    /// Warning and error badges come with collision detection (milestone 5).
+    enum Badge {
+        case warning, error
+
+        var color: NSColor { self == .error ? .systemRed : .systemOrange }
+    }
+
+    /// Outline when idle, filled while any project is active. A red dot means
+    /// something failed (a machine, a tunnel, the config file); an orange dot
+    /// means tunnels were skipped because their port was taken.
     private func updateIcon() {
         let active = !tunnelManager.activeProjectIDs.isEmpty
-        let image = NSImage(systemSymbolName: active ? "hare.fill" : "hare",
-                            accessibilityDescription: active ? "Burrow, tunnels active" : "Burrow")
-        image?.isTemplate = true
-        statusItem.button?.image = image
+        let states = tunnelManager.tunnelStates.values
+        let badge: Badge?
+        if configStore.loadError != nil
+            || tunnelManager.machineStates.values.contains(where: { if case .failed = $0 { true } else { false } })
+            || states.contains(where: { if case .failed = $0 { true } else { false } }) {
+            badge = .error
+        } else if states.contains(where: { if case .conflict = $0 { true } else { false } }) {
+            badge = .warning
+        } else {
+            badge = nil
+        }
+
+        let description = ["Burrow", active ? "tunnels active" : nil,
+                           badge == .error ? "problem" : badge == .warning ? "port conflict" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
+        statusItem.button?.image = Self.icon(active: active, badge: badge, description: description)
+    }
+
+    static func icon(active: Bool, badge: Badge?, description: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        guard let symbol = NSImage(systemSymbolName: active ? "hare.fill" : "hare", accessibilityDescription: description)?
+            .withSymbolConfiguration(config)
+        else { return nil }
+        guard let badge else {
+            symbol.isTemplate = true
+            return symbol
+        }
+
+        // A template image can't carry colour, so draw the hare in the menu
+        // bar's label colour ourselves (resolved per appearance at draw time),
+        // then punch out a corner and add the dot.
+        let size = NSSize(width: symbol.size.width + 3, height: max(symbol.size.height, 16))
+        let image = NSImage(size: size, flipped: false) { rect in
+            let glyph = NSRect(x: 0, y: (rect.height - symbol.size.height) / 2,
+                               width: symbol.size.width, height: symbol.size.height)
+            symbol.draw(in: glyph)
+            NSColor.labelColor.set()
+            glyph.fill(using: .sourceAtop)
+
+            let dot = NSRect(x: rect.maxX - 7, y: 1, width: 7, height: 7)
+            NSGraphicsContext.current?.compositingOperation = .clear
+            NSBezierPath(ovalIn: dot.insetBy(dx: -1.5, dy: -1.5)).fill()
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+            badge.color.setFill()
+            NSBezierPath(ovalIn: dot).fill()
+            return true
+        }
+        image.accessibilityDescription = description
+        return image
     }
 
     // MARK: Menu
@@ -55,6 +107,24 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 menu.addItem(disabled(String(line), indent: 1))
             }
             menu.addItem(action("Show Config File in Finder", #selector(revealConfig)))
+            menu.addItem(.separator())
+        }
+
+        let warnings = configStore.warnings
+        if !warnings.isEmpty {
+            let item = NSMenuItem(title: "\(warnings.count) config warning\(warnings.count == 1 ? "" : "s")",
+                                  action: nil, keyEquivalent: "")
+            item.image = symbol("exclamationmark.triangle", color: .secondaryLabelColor)
+            let submenu = NSMenu()
+            for warning in warnings {
+                let line = disabled(warning.description)
+                line.toolTip = warning.description
+                submenu.addItem(line)
+            }
+            submenu.addItem(.separator())
+            submenu.addItem(action("Show Config File in Finder", #selector(revealConfig)))
+            item.submenu = submenu
+            menu.addItem(item)
             menu.addItem(.separator())
         }
 
@@ -102,19 +172,34 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         case .up:
             item.state = .on
             item.toolTip = "All \(enabled.count) tunnels up"
-        case .degraded(let failed, let total):
+        case .degraded(let failed, let conflicts, let total):
             item.state = .on
-            item.image = symbol("exclamationmark.triangle.fill", color: .systemOrange)
-            item.toolTip = "\(failed) of \(total) tunnels failed"
+            item.image = failed > 0
+                ? symbol("xmark.octagon.fill", color: .systemRed)
+                : symbol("exclamationmark.triangle.fill", color: .systemOrange)
+            item.toolTip = [
+                failed > 0 ? "\(failed) failed" : nil,
+                conflicts > 0 ? "\(conflicts) skipped (port in use)" : nil,
+            ].compactMap { $0 }.joined(separator: ", ") + " of \(total) tunnels"
         }
         menu.addItem(item)
 
-        // Explain failures right under the project.
+        // Explain problems right under the project.
         guard tunnelManager.isActive(project.id) else { return }
         for tunnel in enabled {
-            guard case .failed(let reason) = tunnelManager.tunnelStates[tunnel.id] else { continue }
-            let line = disabled("\(tunnel.name): \(reason)", indent: 1)
-            line.toolTip = reason
+            let line: NSMenuItem
+            switch tunnelManager.tunnelStates[tunnel.id] {
+            case .conflict(let reason):
+                line = disabled("\(tunnel.name) skipped: \(reason)", indent: 1)
+                line.image = symbol("exclamationmark.triangle.fill", color: .systemOrange)
+                line.toolTip = reason
+            case .failed(let reason):
+                line = disabled("\(tunnel.name) failed: \(reason)", indent: 1)
+                line.image = symbol("xmark.circle.fill", color: .systemRed)
+                line.toolTip = reason
+            default:
+                continue
+            }
             menu.addItem(line)
         }
     }

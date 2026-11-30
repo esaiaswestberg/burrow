@@ -121,19 +121,35 @@ func freePort() throws -> Int {
     return Int(UInt16(bigEndian: addr.sin_port))
 }
 
-/// Holds a port on 127.0.0.1 until released, like another app would.
+/// Holds a port until released, like another app would. Defaults to 127.0.0.1.
 final class PortHolder {
     let fd: Int32
 
-    init(port: Int) throws {
-        fd = socket(AF_INET, SOCK_STREAM, 0)
-        var addr = loopback(port: port)
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    init(port: Int, address: String = "127.0.0.1") throws {
+        let isIPv6 = address.contains(":")
+        fd = socket(isIPv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)
+        let bound: Int32
+        if isIPv6 {
+            var on: Int32 = 1
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in6()
+            addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr.sin6_family = sa_family_t(AF_INET6)
+            addr.sin6_port = in_port_t(UInt16(port).bigEndian)
+            inet_pton(AF_INET6, address, &addr.sin6_addr)
+            bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
+            }
+        } else {
+            var addr = loopback(port: port)
+            addr.sin_addr = in_addr(s_addr: inet_addr(address))
+            bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
         }
         guard bound == 0, listen(fd, 1) == 0 else {
             close(fd)
-            throw TestError("couldn't hold port \(port)")
+            throw TestError("couldn't hold \(address) port \(port)")
         }
     }
 

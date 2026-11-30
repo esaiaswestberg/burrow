@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import BurrowCore
@@ -75,13 +76,15 @@ final class TunnelManagerIntegrationTests {
         let free = try freePort()
         await activate([project([local("a-busy", port: busy), local("b-free", port: free)])])
 
-        guard case .failed(let reason) = manager.tunnelStates["a-busy"] else {
-            Issue.record("expected failure, got \(String(describing: manager.tunnelStates["a-busy"]))")
+        // Detected before ssh is even asked, and the owner is named.
+        guard case .conflict(let reason) = manager.tunnelStates["a-busy"] else {
+            Issue.record("expected conflict, got \(String(describing: manager.tunnelStates["a-busy"]))")
             return
         }
-        #expect(reason == "127.0.0.1:\(busy) is already in use")
+        #expect(reason.hasPrefix("127.0.0.1:\(busy) is in use by "))
+        #expect(reason.hasSuffix("(pid \(getpid()))"))
         #expect(manager.tunnelStates["b-free"] == .up)
-        #expect(manager.status(of: box.config.projects[0]) == .degraded(failed: 1, of: 2))
+        #expect(manager.status(of: box.config.projects[0]) == .degraded(failed: 0, conflicts: 1, of: 2))
         #expect(try readBanner(port: free).hasPrefix("SSH-2.0-"))
         withExtendedLifetime(holder) {}
     }
@@ -228,9 +231,9 @@ final class TunnelManagerIntegrationTests {
                            kind: .local(bind: nil, port: port, target: .init(host: "127.0.0.1", port: 1)))
         await activate([project([local("a", port: port)], id: "p1"), project([other], id: "p2")])
 
-        let states = [manager.tunnelStates["a"], manager.tunnelStates["other"]]
-        #expect(states.filter { $0 == .up }.count == 1)
-        #expect(states.contains(.failed("127.0.0.1:\(port) is already in use")))
+        // The earlier-activated project keeps the port.
+        #expect(manager.tunnelStates["a"] == .up)
+        #expect(manager.tunnelStates["other"] == .conflict("127.0.0.1:\(port) is already used by a in P"))
     }
 
     @Test func projectSpansTwoMachines() async throws {
@@ -257,7 +260,7 @@ final class TunnelManagerIntegrationTests {
             return
         }
         #expect(manager.tunnelStates["a"] == .up)
-        #expect(manager.status(of: box.config.projects[0]) == .degraded(failed: 1, of: 2))
+        #expect(manager.status(of: box.config.projects[0]) == .degraded(failed: 1, conflicts: 0, of: 2))
         #expect(try readBanner(port: portA).hasPrefix("SSH-2.0-"))
     }
 
@@ -288,5 +291,48 @@ final class TunnelManagerIntegrationTests {
             return
         }
         withExtendedLifetime(silent) {}
+    }
+
+    // MARK: Collisions
+
+    @Test func conflictedTunnelStartsOnceThePortFrees() async throws {
+        let port = try freePort()
+        let other = Tunnel(id: "other", name: "other", machineID: "test",
+                           kind: .local(bind: nil, port: port, target: .init(host: "127.0.0.1", port: server.port)))
+        let first = Tunnel(id: "first", name: "first", machineID: "test",
+                           kind: .local(bind: nil, port: port, target: .init(host: "127.0.0.1", port: 1)))
+        await activate([project([first], id: "p1"), project([other], id: "p2")])
+        guard case .conflict = manager.tunnelStates["other"] else {
+            Issue.record("expected conflict")
+            return
+        }
+
+        manager.setActive("p1", false)
+        await manager.waitUntilIdle()
+        #expect(manager.tunnelStates["other"] == .up)
+        #expect(try readBanner(port: port).hasPrefix("SSH-2.0-"))
+    }
+
+    @Test func conflictsWithinOneProjectKeepTheFirstTunnel() async throws {
+        let port = try freePort()
+        let second = Tunnel(id: "b", name: "second", machineID: "test",
+                            kind: .local(bind: "localhost", port: port, target: .init(host: "127.0.0.1", port: 1)))
+        await activate([project([local("a", port: port), second])])
+        #expect(manager.tunnelStates["a"] == .up)
+        #expect(manager.tunnelStates["b"] == .conflict("localhost:\(port) is already used by a in P"))
+    }
+
+    @Test func busyRemotePortIsAConflict() async throws {
+        // The "machine" is this Mac, so holding the port here makes it busy there.
+        let port = try freePort()
+        let v4 = try PortHolder(port: port)
+        let v6 = try PortHolder(port: port, address: "::1")
+        await activate([project([
+            Tunnel(id: "r", name: "r", machineID: "test",
+                   kind: .remote(bind: nil, port: port, target: .init(host: "127.0.0.1", port: 1))),
+        ])])
+        #expect(manager.tunnelStates["r"] == .conflict(
+            "Port \(port) on Test sshd is already in use, or remote forwarding isn't allowed there"))
+        withExtendedLifetime((v4, v6)) {}
     }
 }

@@ -172,9 +172,19 @@ A `CollisionEngine` is a pure function over (all projects, active set, live sock
 3. **Against other processes (local side only):** before starting, try a test `bind()` on the address and port. If it fails, use `libproc` (`proc_pidfdinfo`) or `lsof -nP -iTCP:<port> -sTCP:LISTEN` to name the owner ("postgres, pid 812").
 4. **Remote side (-R):** a check on the remote host isn't possible up front, so a `-O forward` failure (exit 255, "remote port forwarding failed") is reported as a collision on that tunnel. This was checked against OpenSSH 10.3.
 
-**Activation policy:** start every tunnel that doesn't conflict. Each conflicting one is marked `.conflict`, gets a warning badge in the menu, and appears in one notification ("Shop backend: 2 tunnels skipped — 5432 in use by postgres").
+**Activation policy:** start every tunnel that doesn't conflict; each conflicting one gets the `conflict` state (orange) with a reason and isn't started. Tunnels that are already up keep their port; otherwise the earlier-activated project wins, then the earlier tunnel in a project. A skipped tunnel is retried on the next pass (any toggle or config edit), so it starts once the port frees up. Reasons name the holder:
+- "127.0.0.1:5432 is already used by Postgres in Shop backend"
+- "127.0.0.1:5000 is in use by ControlCenter (pid 1015)" (AirPlay Receiver, a real-world case)
+- "… is in use by another process" (a root-owned daemon libproc can't see; the test bind catches it)
+- "Port 9000 on Prod bastion is already in use, or remote forwarding isn't allowed there" (`-R`, reported by ssh)
 
-**Edit-time:** port fields in the editor show a live ⚠︎ with a tooltip naming what they collide with. This covers within-project and other-project overlaps (informational) and the current OS listeners.
+The scan of listening sockets uses libproc (`proc_listallpids`, `PROC_PIDLISTFDS`, `PROC_PIDFDSOCKETINFO`). It sees the user's own processes in about 5 ms, and Burrow's own ssh masters are excluded. If a port gets taken between the check and ssh's bind, ssh's failure is reported as a conflict too, with the owner looked up then.
+
+**Badges:** the menu bar icon gets a red dot when something failed (a machine, a tunnel, or the config file) and an orange dot when tunnels were skipped for conflicts. Config warnings, including within-project collisions, are listed in a "N config warnings" submenu and don't badge the icon.
+
+**Notifications** for skipped tunnels arrive with the other notifications in milestone 9.
+
+**Edit-time:** the validator already flags within-project collisions, replaying activation order so a tunnel identical to an earlier one (which shares its forward) isn't flagged. In the editor (milestone 8), port fields show a live ⚠︎ with a tooltip naming what they collide with: within-project collisions and current OS listeners.
 
 **Port overview table:** every defined endpoint across all projects, sortable, with conflicts and the current OS owner highlighted.
 

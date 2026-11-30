@@ -82,6 +82,9 @@ final class ControlMaster {
 
     var isRunning: Bool { process?.isRunning == true }
 
+    /// The master's pid, so its own listening sockets aren't mistaken for collisions.
+    var pid: Int32? { isRunning ? process?.processIdentifier : nil }
+
     /// Starts the master and returns once it accepts control commands.
     func start(directory: ControlDirectory, timeout: Duration = .seconds(45)) async throws(SSHError) {
         do {
