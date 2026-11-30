@@ -35,29 +35,52 @@ public struct SSHCommandBuilder: Sendable {
     }
 
     /// Arguments for the long-running master connection (no forwards yet).
+    /// Options Burrow relies on to manage the connection; `options:` can't change them.
+    /// (ssh keeps the first value it sees for an option, so these go first.)
+    static let fixedOptions: [(String, String)] = [
+        ("ControlPersist", "no"),
+        ("ExitOnForwardFailure", "yes"),
+        // No prompts yet: agent and unencrypted keys only. The askpass
+        // helper (milestone 6) replaces this for passwords, passphrases,
+        // 2FA and host key confirmation.
+        ("BatchMode", "yes"),
+    ]
+
+    /// Burrow's defaults; a machine's `options:` (and `keepalive:`) override them.
+    static let defaultOptions: [(String, String)] = [
+        ("ServerAliveInterval", String(Machine.Keepalive.default.interval)),
+        ("ServerAliveCountMax", String(Machine.Keepalive.default.countMax)),
+        ("ConnectTimeout", "15"),
+    ]
+
+    /// Arguments for the long-running master connection (no forwards yet).
+    ///
+    /// Precedence, highest first: Burrow's fixed options, the machine's
+    /// `keepalive`, its `options`, Burrow's defaults, then ~/.ssh/config.
     public func masterArguments() -> [String] {
-        let keepalive = machine.keepalive ?? .default
-        var args = [
-            "-M", "-N",
-            "-S", controlPath,
-            "-o", "ControlPersist=no",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=\(keepalive.interval)",
-            "-o", "ServerAliveCountMax=\(keepalive.countMax)",
-            "-o", "ConnectTimeout=15",
-            // No prompts yet: agent and unencrypted keys only. The askpass
-            // helper (milestone 6) replaces this for passwords, passphrases,
-            // 2FA and host key confirmation.
-            "-o", "BatchMode=yes",
-        ]
+        var args = ["-M", "-N", "-S", controlPath]
+        var seen: Set<String> = []
+        func option(_ key: String, _ value: String) {
+            // Compare case-insensitively, like ssh does.
+            guard seen.insert(key.lowercased()).inserted else { return }
+            args += ["-o", "\(key)=\(value)"]
+        }
+
+        for (key, value) in Self.fixedOptions { option(key, value) }
+        if let keepalive = machine.keepalive {
+            option("ServerAliveInterval", String(keepalive.interval))
+            option("ServerAliveCountMax", String(keepalive.countMax))
+        }
+        for key in machine.options.keys.sorted() {
+            option(key, machine.options[key]!)
+        }
+        for (key, value) in Self.defaultOptions { option(key, value) }
+
         if case .manual(let host) = machine.source {
             if host.port != 22 { args += ["-p", String(host.port)] }
             if let user = host.user { args += ["-l", user] }
             if let identity = host.identityFile { args += ["-i", identity] }
             if let jump = host.proxyJump { args += ["-J", jump] }
-        }
-        for key in machine.options.keys.sorted() {
-            args += ["-o", "\(key)=\(machine.options[key]!)"]
         }
         args.append(destination)
         return args

@@ -41,13 +41,14 @@ public final class TunnelManager {
     @ObservationIgnored private let configProvider: @MainActor () -> BurrowConfig
     @ObservationIgnored private let directory: ControlDirectory
     @ObservationIgnored private var masters: [EntityID: ControlMaster] = [:]
-    /// Forwards that are currently set up on a master, keyed by tunnel id.
-    @ObservationIgnored private var applied: [EntityID: Applied] = [:]
+    /// Forwards currently set up on a master, with the tunnels relying on each.
+    @ObservationIgnored private var forwards: [ForwardKey: Set<EntityID>] = [:]
     @ObservationIgnored private var reconcileTask: Task<Void, Never>?
     @ObservationIgnored private var needsAnotherPass = false
     @ObservationIgnored private var cleanupTask: Task<Void, Never>?
 
-    private struct Applied: Equatable {
+    /// One forward on one machine's connection.
+    private struct ForwardKey: Hashable {
         var machineID: EntityID
         var kind: Tunnel.Kind
     }
@@ -139,13 +140,16 @@ public final class TunnelManager {
         // Projects deleted from the config can't stay active.
         activeProjectIDs = activeProjectIDs.filter { config.project($0) != nil }
 
-        var desired: [EntityID: (tunnel: Tunnel, machine: Machine)] = [:]
+        // What should be running: each enabled tunnel of each active project,
+        // grouped by the forward it needs. Identical tunnels in two projects
+        // share one forward, since ssh can only hold it once per connection.
+        var desired: [ForwardKey: [Tunnel]] = [:]
         var wanted: Set<EntityID> = []
         for project in config.projects where activeProjectIDs.contains(project.id) {
             for tunnel in project.tunnels where tunnel.enabled {
                 wanted.insert(tunnel.id)
-                if let machine = config.machine(tunnel.machineID) {
-                    desired[tunnel.id] = (tunnel, machine)
+                if config.machine(tunnel.machineID) != nil {
+                    desired[ForwardKey(machineID: tunnel.machineID, kind: tunnel.kind), default: []].append(tunnel)
                 } else {
                     tunnelStates[tunnel.id] = .failed("No machine with id \"\(tunnel.machineID)\"")
                 }
@@ -157,22 +161,26 @@ public final class TunnelManager {
             await stopMaster(machineID, reason: config.machine(machineID) == nil ? "removed" : "settings changed")
         }
 
-        // Cancel forwards that are no longer wanted or whose spec changed.
-        for (tunnelID, current) in applied {
-            let target = desired[tunnelID].map { Applied(machineID: $0.machine.id, kind: $0.tunnel.kind) }
-            guard target != current else { continue }
-            if let master = masters[current.machineID], master.isRunning {
-                await master.cancel(current.kind)
-                logs.add(.info, "Closed \(describe(current.kind))", machine: current.machineID)
+        // Cancel forwards no tunnel wants any more; update who uses the rest.
+        for (key, users) in forwards {
+            let stillWanted = Set(desired[key, default: []].map(\.id))
+            if stillWanted.isEmpty {
+                if let master = masters[key.machineID], master.isRunning {
+                    await master.cancel(key.kind)
+                    logs.add(.info, "Closed \(describe(key.kind))", machine: key.machineID)
+                }
+                forwards[key] = nil
+            } else if stillWanted != users {
+                forwards[key] = stillWanted
+                for tunnelID in stillWanted { tunnelStates[tunnelID] = .up }
             }
-            applied[tunnelID] = nil
         }
         for tunnelID in tunnelStates.keys where !wanted.contains(tunnelID) {
             tunnelStates[tunnelID] = nil
         }
 
         // Close connections nothing needs any more.
-        let neededMachines = Set(desired.values.map(\.machine.id))
+        let neededMachines = Set(desired.keys.map(\.machineID))
         for machineID in masters.keys where !neededMachines.contains(machineID) {
             await stopMaster(machineID, reason: nil)
         }
@@ -180,52 +188,61 @@ public final class TunnelManager {
             machineStates[machineID] = nil
         }
 
-        // Connect and add missing forwards, machine by machine.
-        let byMachine = Dictionary(grouping: desired.values, by: \.machine.id)
-        for (machineID, entries) in byMachine.sorted(by: { $0.key < $1.key }) {
-            let pending = entries.filter { applied[$0.tunnel.id] == nil }
-            guard !pending.isEmpty else { continue }
-            let machine = entries[0].machine
+        // Connect and add missing forwards. Machines are brought up in
+        // parallel so a slow or unreachable host doesn't hold up the others.
+        let missing = desired.filter { forwards[$0.key] == nil }
+        let byMachine = Dictionary(grouping: missing, by: \.key.machineID)
+        let sshPath = config.preferences.sshPath
+        let connections = byMachine.compactMap { machineID, entries -> Task<Void, Never>? in
+            guard let machine = config.machine(machineID) else { return nil }
+            let pending = entries.sorted { $0.key.kind.listenPort < $1.key.kind.listenPort }
+            return Task { await self.bringUp(machine, pending: pending, sshPath: sshPath) }
+        }
+        for connection in connections {
+            await connection.value
+        }
+    }
 
-            let master: ControlMaster
-            if let existing = masters[machineID], existing.isRunning {
-                master = existing
-            } else {
-                for entry in pending { tunnelStates[entry.tunnel.id] = .starting }
-                machineStates[machineID] = .connecting
-                let fresh = ControlMaster(machine: machine, sshPath: config.preferences.sshPath,
-                                          directory: directory, logs: logs)
-                fresh.onUnexpectedExit = { [weak self, weak fresh] reason in
-                    guard let self, let fresh else { return }
-                    self.masterDied(fresh, reason: reason)
-                }
-                masters[machineID] = fresh
-                do {
-                    try await fresh.start(directory: directory)
-                } catch {
-                    masters[machineID] = nil
-                    machineStates[machineID] = .failed(error.description)
-                    for entry in pending {
-                        tunnelStates[entry.tunnel.id] = .failed("Couldn't connect: \(error.description)")
-                    }
-                    continue
-                }
-                master = fresh
-                machineStates[machineID] = .connected
+    /// Connects one machine if needed, then adds its missing forwards in order.
+    private func bringUp(_ machine: Machine, pending: [(key: ForwardKey, value: [Tunnel])], sshPath: String) async {
+        let machineID = machine.id
+        let master: ControlMaster
+        if let existing = masters[machineID], existing.isRunning {
+            master = existing
+        } else {
+            for (_, tunnels) in pending { for tunnel in tunnels { tunnelStates[tunnel.id] = .starting } }
+            machineStates[machineID] = .connecting
+            let fresh = ControlMaster(machine: machine, sshPath: sshPath, directory: directory, logs: logs)
+            fresh.onUnexpectedExit = { [weak self, weak fresh] reason in
+                guard let self, let fresh else { return }
+                self.masterDied(fresh, reason: reason)
             }
-
-            for entry in pending.sorted(by: { $0.tunnel.id < $1.tunnel.id }) {
-                let tunnel = entry.tunnel
-                tunnelStates[tunnel.id] = .starting
-                do {
-                    try await master.forward(tunnel.kind)
-                    applied[tunnel.id] = Applied(machineID: machineID, kind: tunnel.kind)
-                    tunnelStates[tunnel.id] = .up
-                    logs.add(.info, "Opened \(tunnel.name): \(describe(tunnel.kind))", machine: machineID)
-                } catch {
-                    tunnelStates[tunnel.id] = .failed(error.description)
-                    logs.add(.error, "\(tunnel.name) failed: \(error.description)", machine: machineID)
+            masters[machineID] = fresh
+            do {
+                try await fresh.start(directory: directory)
+            } catch {
+                masters[machineID] = nil
+                machineStates[machineID] = .failed(error.description)
+                for (_, tunnels) in pending {
+                    for tunnel in tunnels { tunnelStates[tunnel.id] = .failed("Couldn't connect: \(error.description)") }
                 }
+                return
+            }
+            master = fresh
+            machineStates[machineID] = .connected
+        }
+
+        for (key, tunnels) in pending {
+            let names = tunnels.map(\.name).joined(separator: ", ")
+            for tunnel in tunnels { tunnelStates[tunnel.id] = .starting }
+            do {
+                try await master.forward(key.kind)
+                forwards[key] = Set(tunnels.map(\.id))
+                for tunnel in tunnels { tunnelStates[tunnel.id] = .up }
+                logs.add(.info, "Opened \(names): \(describe(key.kind))", machine: machineID)
+            } catch {
+                for tunnel in tunnels { tunnelStates[tunnel.id] = .failed(error.description) }
+                logs.add(.error, "\(names) failed: \(error.description)", machine: machineID)
             }
         }
     }
@@ -234,8 +251,8 @@ public final class TunnelManager {
         guard let master = masters.removeValue(forKey: machineID) else { return }
         if let reason { logs.add(.info, "Reconnecting (\(reason))", machine: machineID) }
         await master.stop()
-        for (tunnelID, current) in applied where current.machineID == machineID {
-            applied[tunnelID] = nil
+        for key in forwards.keys where key.machineID == machineID {
+            forwards[key] = nil
         }
         machineStates[machineID] = nil
     }
@@ -245,9 +262,9 @@ public final class TunnelManager {
         guard masters[machineID] === master else { return }
         masters[machineID] = nil
         machineStates[machineID] = .failed(reason)
-        for (tunnelID, current) in applied where current.machineID == machineID {
-            applied[tunnelID] = nil
-            tunnelStates[tunnelID] = .failed("Connection lost: \(reason)")
+        for (key, users) in forwards where key.machineID == machineID {
+            forwards[key] = nil
+            for tunnelID in users { tunnelStates[tunnelID] = .failed("Connection lost: \(reason)") }
         }
         // Automatic reconnect arrives in milestone 7; toggling the project retries.
     }

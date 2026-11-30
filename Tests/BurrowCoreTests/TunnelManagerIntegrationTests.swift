@@ -199,4 +199,94 @@ final class TunnelManagerIntegrationTests {
         #expect(manager.machineStates.isEmpty)
         #expect(throws: (any Error).self) { try readBanner(port: port) }
     }
+
+    // MARK: Several projects and machines
+
+    @Test func identicalTunnelsInTwoProjectsShareOneForward() async throws {
+        let port = try freePort()
+        let p1 = project([local("pg-1", port: port)], id: "p1")
+        let p2 = project([local("pg-2", port: port)], id: "p2")
+        await activate([p1, p2])
+        #expect(manager.tunnelStates["pg-1"] == .up)
+        #expect(manager.tunnelStates["pg-2"] == .up)
+
+        // Turning one project off must not take the forward from the other.
+        manager.setActive("p1", false)
+        await manager.waitUntilIdle()
+        #expect(manager.tunnelStates["pg-1"] == nil)
+        #expect(manager.tunnelStates["pg-2"] == .up)
+        #expect(try readBanner(port: port).hasPrefix("SSH-2.0-"))
+
+        manager.setActive("p2", false)
+        await manager.waitUntilIdle()
+        #expect(throws: (any Error).self) { try readBanner(port: port) }
+    }
+
+    @Test func samePortWithDifferentTargetsConflicts() async throws {
+        let port = try freePort()
+        let other = Tunnel(id: "other", name: "other", machineID: "test",
+                           kind: .local(bind: nil, port: port, target: .init(host: "127.0.0.1", port: 1)))
+        await activate([project([local("a", port: port)], id: "p1"), project([other], id: "p2")])
+
+        let states = [manager.tunnelStates["a"], manager.tunnelStates["other"]]
+        #expect(states.filter { $0 == .up }.count == 1)
+        #expect(states.contains(.failed("127.0.0.1:\(port) is already in use")))
+    }
+
+    @Test func projectSpansTwoMachines() async throws {
+        let second = try TestSSHServer()
+        let portA = try freePort()
+        let portB = try freePort()
+        let onB = Tunnel(id: "b", name: "b", machineID: "second",
+                         kind: .local(bind: nil, port: portB, target: .init(host: "127.0.0.1", port: second.port)))
+        await activate([project([local("a", port: portA), onB])],
+                       machines: [server.machine(), second.machine(id: "second")])
+
+        #expect(manager.machineStates["test"] == .connected)
+        #expect(manager.machineStates["second"] == .connected)
+        #expect(try readBanner(port: portA).hasPrefix("SSH-2.0-"))
+        #expect(try readBanner(port: portB).hasPrefix("SSH-2.0-"))
+
+        // Losing one machine leaves the other's tunnels alone.
+        second.killSessions()
+        for _ in 0..<100 where manager.machineStates["second"] == .connected {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard case .failed = manager.tunnelStates["b"] else {
+            Issue.record("tunnel on the lost machine should fail")
+            return
+        }
+        #expect(manager.tunnelStates["a"] == .up)
+        #expect(manager.status(of: box.config.projects[0]) == .degraded(failed: 1, of: 2))
+        #expect(try readBanner(port: portA).hasPrefix("SSH-2.0-"))
+    }
+
+    @Test func slowMachineDoesNotHoldUpOthers() async throws {
+        // Accepts TCP connections but never sends an SSH banner.
+        let silentPort = try freePort()
+        let silent = try PortHolder(port: silentPort)
+        let slow = Machine(id: "slow", name: "Slow",
+                           source: .manual(.init(hostname: "127.0.0.1", port: silentPort)),
+                           options: ["ConnectTimeout": "4", "IdentityAgent": "none"])
+        let fastPort = try freePort()
+        let onSlow = Tunnel(id: "s", name: "s", machineID: "slow", kind: .dynamic(bind: nil, port: try freePort()))
+
+        box.config = BurrowConfig(machines: [server.machine(), slow],
+                                  projects: [project([onSlow, local("fast", port: fastPort)])])
+        let started = ContinuousClock.now
+        manager.setActive("p", true)
+
+        while manager.tunnelStates["fast"] != .up, ContinuousClock.now - started < .seconds(3) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(manager.tunnelStates["fast"] == .up, "fast tunnel waited for the slow machine")
+        #expect(manager.machineStates["slow"] == .connecting)
+
+        await manager.waitUntilIdle()
+        guard case .failed = manager.machineStates["slow"] else {
+            Issue.record("slow machine should time out, is \(String(describing: manager.machineStates["slow"]))")
+            return
+        }
+        withExtendedLifetime(silent) {}
+    }
 }

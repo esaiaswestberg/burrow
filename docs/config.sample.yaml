@@ -49,10 +49,14 @@ machines:
     #   password           ask for the password, optionally save it in Keychain
     # 2FA / one-time-code prompts are always shown, whatever you pick.
     auth: keyWithPassphrase
-    # Extra `ssh -o Key=Value` options.
+    # Extra `ssh -o Key=Value` options. They override Burrow's defaults
+    # (ServerAliveInterval, ServerAliveCountMax, ConnectTimeout=15) and
+    # ~/.ssh/config. Burrow ignores ControlMaster, ControlPath, ControlPersist,
+    # ExitOnForwardFailure and BatchMode here, because it manages them itself.
     options:
       Compression: "yes"         # quote yes/no/on/off so YAML keeps them as text
-    # Overrides ServerAliveInterval / ServerAliveCountMax (default 15 / 3).
+    # Overrides ServerAliveInterval / ServerAliveCountMax (default 15 / 3),
+    # including any value set for them in options.
     keepalive:
       interval: 30
       countMax: 4
@@ -70,9 +74,13 @@ projects:
         name: Postgres
         machine: staging-db
         local:
-          bind: 127.0.0.1        # optional; default is loopback only
+          bind: 127.0.0.1        # optional; the default. Avoid "localhost": it means both
+                                 # 127.0.0.1 and ::1, and a port busy on one goes unnoticed
           port: 5432
           to: db.internal:5432   # IPv6 targets use brackets: "[fd00::5]:5432"
+
+      # Tunnels in different projects that are identical (same machine, port
+      # and target) share one forward, so they can be active at the same time.
 
       # Disabled tunnels stay in the project but don't start with it.
       - id: shop-redis

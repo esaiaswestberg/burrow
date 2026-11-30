@@ -28,6 +28,9 @@ public struct ConfigIssue: Hashable, Sendable, CustomStringConvertible {
 public enum ConfigValidator {
     static let validPorts = 1...65535
     static let wildcardBinds: Set<String> = ["0.0.0.0", "*", "::", "[::]", ""]
+    /// ssh options Burrow sets itself; values in `options:` are ignored.
+    static let managedOptions: Set<String> = Set(
+        (SSHCommandBuilder.fixedOptions.map(\.0) + ["ControlMaster", "ControlPath"]).map { $0.lowercased() })
 
     public static func validate(_ config: BurrowConfig) -> [ConfigIssue] {
         var issues: [ConfigIssue] = []
@@ -69,6 +72,9 @@ public enum ConfigValidator {
             if let keepalive = machine.keepalive {
                 if keepalive.interval < 1 { error("\(path).keepalive.interval", "must be at least 1") }
                 if keepalive.countMax < 1 { error("\(path).keepalive.countMax", "must be at least 1") }
+            }
+            for key in machine.options.keys.sorted() where managedOptions.contains(key.lowercased()) {
+                warning("\(path).options.\(key)", "Burrow manages \(key) itself, so this value is ignored")
             }
         }
 
@@ -117,6 +123,11 @@ public enum ConfigValidator {
                 if let bind = tunnel.kind.bindAddress, wildcardBinds.contains(bind) {
                     let side = kindKey == "remote" ? "the machine's network" : "your local network"
                     warning("\(path).\(kindKey).bind", "binding to all interfaces exposes this port to \(side)")
+                } else if kindKey != "remote", tunnel.kind.bindAddress?.lowercased() == "localhost" {
+                    // ssh binds both 127.0.0.1 and ::1 and succeeds if either works,
+                    // so a busy 127.0.0.1 would go unnoticed.
+                    warning("\(path).\(kindKey).bind",
+                            "localhost means both 127.0.0.1 and ::1, and a port busy on one goes unnoticed; use 127.0.0.1 or leave bind out")
                 }
             }
         }

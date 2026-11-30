@@ -64,3 +64,23 @@ import Testing
         ])
     }
 }
+
+extension ConfigValidatorTests {
+    @Test func managedSSHOptionsWarn() {
+        var machine = box
+        machine.options = ["batchmode": "no", "ControlPath": "/tmp/x", "Compression": "yes"]
+        let issues = ConfigValidator.validate(config(tunnels: [], machines: [machine]))
+        #expect(issues.errors.isEmpty)
+        #expect(issues.warnings.map(\.path) == ["machines[0].options.ControlPath", "machines[0].options.batchmode"])
+    }
+
+    @Test func localhostBindWarnsForLocalAndDynamicOnly() {
+        let issues = ConfigValidator.validate(config(tunnels: [
+            local("a", bind: "localhost"),
+            Tunnel(id: "b", name: "T", machineID: "box", kind: .dynamic(bind: "LOCALHOST", port: 1080)),
+            Tunnel(id: "c", name: "T", machineID: "box",
+                   kind: .remote(bind: "localhost", port: 9000, target: .init(host: "x", port: 1))),
+        ]))
+        #expect(issues.warnings.map(\.path) == ["projects[0].tunnels[0].local.bind", "projects[0].tunnels[1].dynamic.bind"])
+    }
+}

@@ -10,10 +10,10 @@ import Testing
             "-M", "-N", "-S", ctl,
             "-o", "ControlPersist=no",
             "-o", "ExitOnForwardFailure=yes",
+            "-o", "BatchMode=yes",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=3",
             "-o", "ConnectTimeout=15",
-            "-o", "BatchMode=yes",
             "prod-bastion",
         ])
     }
@@ -26,14 +26,51 @@ import Testing
             options: ["Compression": "yes", "AddressFamily": "inet"],
             keepalive: .init(interval: 30, countMax: 4)
         )
-        let args = SSHCommandBuilder(machine: machine, controlPath: ctl).masterArguments()
-        #expect(args.contains("ServerAliveInterval=30"))
-        #expect(args.contains("ServerAliveCountMax=4"))
-        #expect(Array(args.suffix(13)) == [
+        #expect(SSHCommandBuilder(machine: machine, controlPath: ctl).masterArguments() == [
+            "-M", "-N", "-S", ctl,
+            "-o", "ControlPersist=no",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "BatchMode=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=4",
+            "-o", "AddressFamily=inet",
+            "-o", "Compression=yes",
+            "-o", "ConnectTimeout=15",
             "-p", "2222", "-l", "deploy", "-i", "~/.ssh/id_ed25519", "-J", "bastion",
-            "-o", "AddressFamily=inet", "-o", "Compression=yes",
             "10.0.4.12",
         ])
+    }
+
+    /// ssh keeps the first value it sees, so order decides precedence.
+    @Test func optionsOverrideDefaultsButNotFixedSettings() {
+        let machine = Machine(
+            id: "m", name: "M", source: .sshConfigAlias("box"),
+            options: ["connecttimeout": "5", "ServerAliveInterval": "60", "BatchMode": "no", "ControlPersist": "10m"]
+        )
+        let options = optionValues(SSHCommandBuilder(machine: machine, controlPath: ctl).masterArguments())
+        #expect(options["connecttimeout"] == ["5"])
+        #expect(options["serveraliveinterval"] == ["60"])
+        #expect(options["serveralivecountmax"] == ["3"])
+        #expect(options["batchmode"] == ["yes"])
+        #expect(options["controlpersist"] == ["no"])
+    }
+
+    @Test func keepaliveFieldBeatsOptions() {
+        let machine = Machine(id: "m", name: "M", source: .sshConfigAlias("box"),
+                              options: ["ServerAliveInterval": "60"], keepalive: .init(interval: 5, countMax: 2))
+        let options = optionValues(SSHCommandBuilder(machine: machine, controlPath: ctl).masterArguments())
+        #expect(options["serveraliveinterval"] == ["5"])
+        #expect(options["serveralivecountmax"] == ["2"])
+    }
+
+    /// Every `-o Key=Value`, keyed by lowercased name, in order.
+    func optionValues(_ args: [String]) -> [String: [String]] {
+        var result: [String: [String]] = [:]
+        for (flag, value) in zip(args, args.dropFirst()) where flag == "-o" {
+            let parts = value.split(separator: "=", maxSplits: 1).map(String.init)
+            result[parts[0].lowercased(), default: []].append(parts[1])
+        }
+        return result
     }
 
     @Test func defaultPortIsNotPassed() {
