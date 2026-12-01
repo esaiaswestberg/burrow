@@ -2,7 +2,9 @@
 
 <h1 align="center">Burrow</h1>
 
-<p align="center">SSH port tunnels, one click away in the macOS menu bar.</p>
+<p align="center">SSH tunnels and local HTTPS, one click away in the macOS menu bar.</p>
+
+<p align="center"><img src="docs/images/demo.gif" width="880" alt="Turning on a project from Burrow's menu: Safari shows Burrow's &quot;Shop is off&quot; page for https://shop.test, then reloads into the shop once the project's tunnels are up"></p>
 
 Burrow keeps the SSH tunnels you use every day in the menu bar. You set up **machines** (the SSH hosts to go through) and **projects** (sets of ports you use together, like the database and cache of one app), then turn projects on and off with a click or a hotkey.
 
@@ -31,9 +33,17 @@ Burrow needs macOS 14 Sonoma or later and runs natively on Apple silicon and Int
 
 The first time Burrow opens, a short guide imports hosts from your `~/.ssh/config` and helps you create a first project. Afterwards:
 
+<img src="docs/images/menu.png" width="320" align="right" alt="Burrow's menu: projects with checkmarks for the active ones and their https links, then each machine's connection state">
+
 - Click the hare in the menu bar to turn projects on and off and see each machine's state. A dot on the hare means something needs a look: orange for skipped ports or reconnecting, red for errors.
 - **Open Burrow…** (⌘O in the menu) edits machines and projects, lists every forwarded port, and shows the logs.
 - **Settings…** (⌘,) covers launch at login, notifications, reconnecting and the menu hotkey.
+
+<br clear="right">
+
+<p align="center"><img src="docs/images/project-editor.png" width="840" alt="Burrow's window editing the Shop project: a hotkey, an Active switch, and tunnels with their machine, ports and HTTPS domain"></p>
+
+<p align="center"><img src="docs/images/port-overview.png" width="840" alt="Port Overview: every forwarded port with its tunnel, project, machine, target, domain and status"></p>
 
 ## Configuration
 
@@ -76,6 +86,8 @@ In a project, tick **HTTPS** on a local tunnel and give it a domain, optionally 
 
 1. It creates its own certificate authority and asks macOS to trust it (your password).
 2. It writes a file in `/etc/resolver` for each domain so the name points to this Mac (an administrator password).
+
+<p align="center"><img src="docs/images/local-https.png" width="480" alt="The Local HTTPS window: serving https://docs.test and https://shop.test"></p>
 
 After that, `https://<domain>` reaches the port whenever the project is on. Turned off, the domain shows a Burrow page saying so, which reloads by itself. The Burrow menu lists each domain under its project.
 
